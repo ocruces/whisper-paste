@@ -7,6 +7,8 @@ its collaborators (`transcribe`, `paste_text`, `refine`, `recorder`,
 """
 
 import ctypes
+import logging
+import threading
 
 import pytest
 
@@ -805,6 +807,100 @@ def test_registration_failing_on_every_candidate_leaves_no_hotkey(monkeypatch):
     assert config.HOTKEY is None
     assert app._hotkey_handle is None
     assert app._hotkey_error
+
+
+# --------------------------------------------------------------------------- #
+# Resume recovery (on_resume)
+# --------------------------------------------------------------------------- #
+def test_resume_recovery_serializes_hotkey_removal_and_registration(monkeypatch):
+    """A second resume must remove the first recovery's replacement handle."""
+    first_registration_entered = threading.Event()
+    release_first_registration = threading.Event()
+    second_lock_attempted = threading.Event()
+    removed_handles = []
+    registration_count = 0
+
+    class LockThatReportsSecondAttempt:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._attempt_count = 0
+            self._attempt_count_lock = threading.Lock()
+
+        def __enter__(self):
+            with self._attempt_count_lock:
+                self._attempt_count += 1
+                if self._attempt_count == 2:
+                    second_lock_attempted.set()
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            self._lock.release()
+
+    def remove_hotkey(handle):
+        removed_handles.append(handle)
+
+    def register_hotkey():
+        nonlocal registration_count
+        registration_count += 1
+        if registration_count == 1:
+            first_registration_entered.set()
+            assert release_first_registration.wait(timeout=1)
+            app._hotkey_handle = "first replacement"
+        else:
+            app._hotkey_handle = "second replacement"
+
+    monkeypatch.setattr(app.keyboard, "remove_hotkey", remove_hotkey)
+    monkeypatch.setattr(app, "_register_hotkey", register_hotkey)
+    monkeypatch.setattr(app, "_resume_lock", LockThatReportsSecondAttempt())
+    app._hotkey_handle = "original handle"
+
+    first = threading.Thread(target=app.on_resume)
+    second = threading.Thread(target=app.on_resume)
+    first.start()
+    assert first_registration_entered.wait(timeout=1)
+    second.start()
+
+    try:
+        assert second_lock_attempted.wait(timeout=1)
+        assert removed_handles == ["original handle"]
+    finally:
+        release_first_registration.set()
+        first.join(timeout=1)
+        second.join(timeout=1)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert removed_handles == ["original handle", "first replacement"]
+
+
+def test_resume_recovery_does_not_reregister_after_unexpected_removal_failure(monkeypatch):
+    """A failed removal leaves the tracked handle in place and stops recovery."""
+    registered = []
+
+    def remove_hotkey(handle):
+        raise RuntimeError("keyboard hook is unavailable")
+
+    monkeypatch.setattr(app.keyboard, "remove_hotkey", remove_hotkey)
+    monkeypatch.setattr(app, "_register_hotkey", lambda: registered.append(True))
+    app._hotkey_handle = "existing handle"
+
+    app.on_resume()
+
+    assert registered == []
+    assert app._hotkey_handle == "existing handle"
+
+
+def test_resume_recovery_warns_when_registration_leaves_no_usable_handle(monkeypatch, caplog):
+    """A recovery without a handle must not claim that hotkey registration succeeded."""
+    monkeypatch.setattr(app, "_register_hotkey", lambda: None)
+    app._hotkey_handle = None
+    caplog.set_level(logging.INFO, logger="whisper-paste")
+
+    app.on_resume()
+
+    assert "Resume recovery completed; hotkey re-registered." not in caplog.messages
+    assert "Resume recovery completed without a usable hotkey." in caplog.messages
 
 
 def test_idle_title_says_so_when_there_is_no_hotkey():

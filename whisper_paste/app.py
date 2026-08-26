@@ -40,6 +40,10 @@ _hotkey_error = None
 # (transcription, paste) runs in the worker thread with the lock released.
 _state_lock = threading.Lock()
 
+# Serializes tray/hotkey recovery after Windows resume without blocking recording
+# state transitions.
+_resume_lock = threading.Lock()
+
 # Safety-cap timer that force-stops a recording after config.MAX_RECORD_SECONDS.
 _record_timer = None
 
@@ -465,19 +469,30 @@ def _register_hotkey():
 
 def on_resume():
     global _hotkey_handle
-    try:
-        if tray_icon is not None:
-            tray_icon.visible = False
-            tray_icon.visible = True
-    except Exception:
-        logger.exception("Failed to refresh tray icon")
-    try:
+    with _resume_lock:
+        try:
+            if tray_icon is not None:
+                tray_icon.visible = False
+                tray_icon.visible = True
+        except Exception:
+            logger.exception("Failed to refresh tray icon")
+        try:
+            if _hotkey_handle is not None:
+                keyboard.remove_hotkey(_hotkey_handle)
+        except (KeyError, ValueError):
+            pass
+        except Exception:
+            logger.exception("Failed to remove hotkey during resume recovery")
+            return
+        try:
+            _register_hotkey()
+        except Exception:
+            logger.exception("Failed to re-register hotkey after resume")
+            return
         if _hotkey_handle is not None:
-            keyboard.remove_hotkey(_hotkey_handle)
-    except (KeyError, ValueError):
-        pass
-    _register_hotkey()
-    logger.info("Resumed — tray icon and hotkey re-registered.")
+            logger.info("Resume recovery completed; hotkey re-registered.")
+        else:
+            logger.warning("Resume recovery completed without a usable hotkey.")
 
 
 def _resolve_log_dir():
