@@ -26,6 +26,8 @@ def reset_state(monkeypatch):
     """
     transcriber._model = None
     transcriber._backend = None
+    transcriber._in_use = 0
+    transcriber._loading = False
     monkeypatch.setattr(
         transcriber.model_cache,
         "ensure_model",
@@ -34,9 +36,13 @@ def reset_state(monkeypatch):
     saved_gpu = config.USE_GPU
     saved_lang = config.WHISPER_LANGUAGE
     saved_model = config.WHISPER_MODEL
+    saved_beam = config.BEAM_SIZE
     yield
     transcriber._model = None
     transcriber._backend = None
+    transcriber._in_use = 0
+    transcriber._loading = False
+    config.BEAM_SIZE = saved_beam
     config.USE_GPU = saved_gpu
     config.WHISPER_LANGUAGE = saved_lang
     config.WHISPER_MODEL = saved_model
@@ -386,3 +392,310 @@ def test_gpu_from_source_still_loads_whisper_cpp(monkeypatch):
 
     assert transcriber._backend == "whisper.cpp"
     assert calls["init"][0] == ("small",)
+
+
+# --------------------------------------------------------------------------- #
+# Low-resource tuning: beam size, load/unload lifecycle, load timing
+# --------------------------------------------------------------------------- #
+class _CountingModel:
+    """faster-whisper stand-in that counts constructions."""
+
+    inits = 0
+
+    def __init__(self, *args, **kwargs):
+        time.sleep(0.002)  # a cold load must measure as > 0 seconds
+        type(self).inits += 1
+
+    def transcribe(self, audio, **kwargs):
+        return ([_Seg("ok")], object())
+
+
+@pytest.fixture
+def counting_model(monkeypatch):
+    config.USE_GPU = False
+    config.WHISPER_LANGUAGE = None
+
+    class Model(_CountingModel):
+        inits = 0
+
+    _install_faster_whisper(monkeypatch, Model)
+    return Model
+
+
+def test_beam_size_is_read_at_call_time(monkeypatch):
+    config.USE_GPU = False
+    config.BEAM_SIZE = 1
+    seen = {}
+
+    class FakeModel:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, audio, **kwargs):
+            seen["beam_size"] = kwargs.get("beam_size")
+            return ([], object())
+
+    _install_faster_whisper(monkeypatch, FakeModel)
+
+    transcriber.transcribe(np.zeros(10, dtype=np.float32))
+
+    assert seen["beam_size"] == 1
+
+
+def test_load_loads_once_and_reports_elapsed_time(counting_model, caplog):
+    with caplog.at_level("INFO", logger=transcriber.logger.name):
+        first = transcriber.load()
+        second = transcriber.load()
+
+    assert first > 0
+    assert second == 0.0
+    assert counting_model.inits == 1
+    assert re.search(r"faster-whisper model loaded in \d+\.\d\ds\.", caplog.text)
+
+
+def test_is_loaded_tracks_load_unload_reload(counting_model):
+    assert transcriber.is_loaded() is False
+    assert transcriber.is_loading() is False
+
+    transcriber.load()
+    assert transcriber.is_loaded() is True
+
+    assert transcriber.unload() is True
+    assert transcriber.is_loaded() is False
+
+    transcriber.load()
+    assert transcriber.is_loaded() is True
+    assert counting_model.inits == 2
+
+
+def test_unload_clears_state_and_transcribe_reloads(counting_model, caplog):
+    transcriber.load()
+
+    with caplog.at_level("INFO", logger=transcriber.logger.name):
+        assert transcriber.unload() is True
+    assert transcriber._model is None
+    assert transcriber._backend is None
+    assert "Whisper model unloaded." in caplog.text
+    assert transcriber.unload() is False
+
+    assert transcriber.transcribe(np.zeros(10, dtype=np.float32)) == "ok"
+    assert transcriber.is_loaded() is True
+    assert counting_model.inits == 2
+
+
+def test_unload_refuses_while_a_transcription_is_running(monkeypatch):
+    config.USE_GPU = False
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingModel:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, audio, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            return ([_Seg("done")], object())
+
+    _install_faster_whisper(monkeypatch, BlockingModel)
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(text=transcriber.transcribe(np.zeros(10, dtype=np.float32)))
+    )
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert transcriber._in_use == 1
+
+        assert transcriber.unload() is False
+        assert transcriber.is_loaded() is True
+    finally:
+        release.set()
+        worker.join(5)
+        assert not worker.is_alive()
+
+    assert result["text"] == "done"
+    assert transcriber._in_use == 0
+    assert transcriber.unload() is True
+
+
+def test_unload_refuses_while_lazy_segment_generator_is_iterating(monkeypatch):
+    """faster-whisper yields segments lazily; _in_use must cover iteration too."""
+    config.USE_GPU = False
+    iter_entered = threading.Event()
+    release = threading.Event()
+
+    class LazyModel:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, audio, **kwargs):
+            def gen():
+                iter_entered.set()
+                assert release.wait(5)
+                yield _Seg("lazy")
+            return (gen(), object())
+
+    _install_faster_whisper(monkeypatch, LazyModel)
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.update(text=transcriber.transcribe(np.zeros(10, dtype=np.float32)))
+    )
+    worker.start()
+    try:
+        assert iter_entered.wait(5)
+        assert transcriber._in_use == 1
+        assert transcriber.unload() is False
+        assert transcriber.is_loaded() is True
+    finally:
+        release.set()
+        worker.join(5)
+        assert not worker.is_alive()
+
+    assert result["text"] == "lazy"
+    assert transcriber._in_use == 0
+    assert transcriber.unload() is True
+
+
+def test_in_use_is_released_when_lazy_segment_generator_raises(monkeypatch):
+    config.USE_GPU = False
+
+    class FailingLazyModel:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, audio, **kwargs):
+            def gen():
+                yield _Seg("partial")
+                raise RuntimeError("mid-stream boom")
+            return (gen(), object())
+
+    _install_faster_whisper(monkeypatch, FailingLazyModel)
+
+    with pytest.raises(RuntimeError, match="mid-stream boom"):
+        transcriber.transcribe(np.zeros(10, dtype=np.float32))
+
+    assert transcriber._in_use == 0
+    assert transcriber.unload() is True
+
+
+def test_in_use_is_released_when_transcription_raises(monkeypatch):
+    config.USE_GPU = False
+
+    class FailingModel:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def transcribe(self, audio, **kwargs):
+            raise RuntimeError("decode boom")
+
+    _install_faster_whisper(monkeypatch, FailingModel)
+
+    with pytest.raises(RuntimeError):
+        transcriber.transcribe(np.zeros(10, dtype=np.float32))
+
+    assert transcriber._in_use == 0
+    assert transcriber.unload() is True
+
+
+def test_unload_respects_the_can_unload_veto(counting_model):
+    transcriber.load()
+
+    assert transcriber.unload(can_unload=lambda: False) is False
+    assert transcriber.is_loaded() is True
+
+    assert transcriber.unload(can_unload=lambda: True) is True
+    assert transcriber.is_loaded() is False
+
+
+def test_is_loading_is_true_only_while_weights_load(monkeypatch):
+    config.USE_GPU = False
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowModel:
+        def __init__(self, *args, **kwargs):
+            entered.set()
+            assert release.wait(5)
+
+    _install_faster_whisper(monkeypatch, SlowModel)
+    worker = threading.Thread(target=transcriber.load)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert transcriber.is_loading() is True
+        assert transcriber.is_loaded() is False
+    finally:
+        release.set()
+        worker.join(5)
+
+    assert transcriber.is_loading() is False
+    assert transcriber.is_loaded() is True
+
+
+def test_failed_load_clears_the_loading_flag(monkeypatch):
+    config.USE_GPU = False
+
+    class BrokenModel:
+        def __init__(self, *args, **kwargs):
+            raise OSError("weights missing")
+
+    _install_faster_whisper(monkeypatch, BrokenModel)
+
+    with pytest.raises(OSError):
+        transcriber.load()
+
+    assert transcriber.is_loading() is False
+    assert transcriber.is_loaded() is False
+
+
+def test_unload_holds_guard_lock_across_veto_and_model_detachment(counting_model):
+    """H2 regression: guard_lock stays held from veto until _model is None."""
+    transcriber.load()
+    lock = threading.Lock()
+    events = []
+
+    class TrackingLock:
+        def __enter__(self):
+            lock.acquire()
+            events.append(("enter", transcriber._model is not None))
+            return self
+
+        def __exit__(self, *exc):
+            events.append(("exit", transcriber._model is not None))
+            lock.release()
+
+    def veto():
+        assert lock.locked()
+        events.append(("veto", transcriber._model is not None))
+        return True
+
+    assert transcriber.unload(can_unload=veto, guard_lock=TrackingLock()) is True
+    assert events == [("enter", True), ("veto", True), ("exit", False)]
+    assert transcriber.is_loaded() is False
+
+
+def test_concurrent_load_and_transcribe_load_exactly_once(counting_model):
+    errors = []
+
+    def run(target):
+        try:
+            target()
+        except Exception as exc:  # pragma: no cover - surfaced via assert below
+            errors.append(exc)
+
+    audio = np.zeros(10, dtype=np.float32)
+    threads = [threading.Thread(target=run, args=(transcriber.load,)) for _ in range(4)]
+    threads += [
+        threading.Thread(target=run, args=(lambda: transcriber.transcribe(audio),))
+        for _ in range(4)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+        assert not t.is_alive()
+
+    assert errors == []
+    assert counting_model.inits == 1
+    assert transcriber._in_use == 0

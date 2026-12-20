@@ -29,6 +29,7 @@ here would bind them before the CLI ever ran.
 import configparser
 import dataclasses
 import logging
+import math
 import os
 import sys
 
@@ -90,6 +91,62 @@ def _parse_path(value):
     return text or None
 
 
+# Upper bound for idle_unload_minutes (7 days). Keeps threading.Timer well
+# below Windows' threading.TIMEOUT_MAX (~71,582 minutes) so a large value
+# cannot raise OverflowError on the timer thread.
+MAX_IDLE_UNLOAD_MINUTES = 10080
+
+
+def parse_beam_size(value):
+    """Strict integer >= 1. Shared with ``app._apply_args`` for --beam-size.
+
+    ASCII digits are checked explicitly rather than trusting ``int()``, which
+    also accepts underscores and a sign: ``1.5``, ``+3`` and ``true`` are typos
+    worth a warning, not values to coerce. ``ValueError`` from Python's
+    ``int_max_str_digits`` limit is converted to ``_Invalid`` so an oversized
+    value warns on this key alone rather than discarding the whole ini file.
+    """
+    text = str(value).strip()
+    if not text.isdigit() or not text.isascii():
+        raise _Invalid("expected a whole number of 1 or more")
+    try:
+        number = int(text)
+    except ValueError:
+        raise _Invalid("expected a whole number of 1 or more")
+    if number < 1:
+        raise _Invalid("expected a whole number of 1 or more")
+    return number
+
+
+def parse_idle_unload_minutes(value):
+    """Finite number of minutes in [0, MAX_IDLE_UNLOAD_MINUTES] (0 = never).
+
+    Shared with ``app._apply_args`` for --idle-unload. ``float()`` happily
+    parses ``nan``/``inf``, and very large finite values overflow Windows'
+    ``threading.TIMEOUT_MAX``, so non-finite, negative and out-of-range values
+    are all rejected explicitly. Whole numbers are returned as ``int`` so the
+    value reads naturally in logs.
+    """
+    text = str(value).strip()
+    try:
+        number = float(text)
+    except ValueError:
+        raise _Invalid(
+            f"expected a number of minutes between 0 and {MAX_IDLE_UNLOAD_MINUTES} "
+            "(0 = never unload)"
+        )
+    if (
+        not math.isfinite(number)
+        or number < 0
+        or number > MAX_IDLE_UNLOAD_MINUTES
+    ):
+        raise _Invalid(
+            f"expected a number of minutes between 0 and {MAX_IDLE_UNLOAD_MINUTES} "
+            "(0 = never unload)"
+        )
+    return int(number) if number.is_integer() else number
+
+
 # ini key -> (config attribute, value parser)
 _KEYS = {
     "language": ("WHISPER_LANGUAGE", _parse_language),
@@ -99,6 +156,9 @@ _KEYS = {
     "output": ("USE_CLIPBOARD", _parse_output),
     "log_transcripts": ("LOG_TRANSCRIPTS", _parse_bool),
     "log_dir": ("LOG_DIR", _parse_path),
+    "beam_size": ("BEAM_SIZE", parse_beam_size),
+    "preload": ("PRELOAD_MODEL", _parse_bool),
+    "idle_unload_minutes": ("IDLE_UNLOAD_MINUTES", parse_idle_unload_minutes),
 }
 
 

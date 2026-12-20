@@ -10,7 +10,19 @@ WHISPER_MODEL = "small"  # Options: tiny, base, small, medium, large-v3
 WHISPER_DEVICE = "cpu"   # CPU mode (no CUDA needed)
 WHISPER_LANGUAGE = None   # None = auto-detect, or set e.g. "en", "es", "fr"
 USE_GPU = False          # toggled via --gpu CLI flag (uses whisper.cpp with Vulkan)
-BEAM_SIZE = 5            # beam search width for the faster-whisper branch
+# Beam search width for the faster-whisper branch. 1 (greedy) is noticeably
+# faster on older/slower CPUs; overridden by whisper-paste.ini / --beam-size.
+DEFAULT_BEAM_SIZE = 5
+BEAM_SIZE = DEFAULT_BEAM_SIZE
+
+# Low-RAM model lifecycle. PRELOAD_MODEL loads the model at startup so the first
+# dictation is fast; False defers the load to the first recording (overlapping
+# it with speech). IDLE_UNLOAD_MINUTES > 0 frees the model after that many
+# minutes without dictation; 0 keeps it loaded. Overridden by
+# whisper-paste.ini (preload, idle_unload_minutes) / --[no-]preload, --idle-unload.
+PRELOAD_MODEL = True
+DEFAULT_IDLE_UNLOAD_MINUTES = 0
+IDLE_UNLOAD_MINUTES = DEFAULT_IDLE_UNLOAD_MINUTES
 
 # Ollama settings (only used when --refine flag is passed)
 OLLAMA_URL = "http://localhost:11434"
