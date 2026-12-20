@@ -362,7 +362,7 @@ def on_hotkey():
                 # Win32 field (see _fit_tooltip) and logger.exception above has
                 # already recorded the full traceback.
                 logger.exception("Failed to start recording")
-                update_tray("idle", tooltip=f"{_label()} — Mic unavailable (in use?). Ready.")
+                update_tray("idle", tooltip=f"{_label()} — Mic unavailable (press hotkey again). Ready.")
                 return
             _cancel_idle_timer()
             _start_record_timer()
