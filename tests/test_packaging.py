@@ -361,6 +361,26 @@ def test_install_and_ci_use_the_dev_extra():
     assert "requirements-dev.txt" not in workflow
 
 
+def test_benchmark_script_is_dev_only_and_never_bundled():
+    """scripts/benchmark_whisper.py is a developer tool, not part of the app.
+
+    It must not reach the portable ZIP (spec / build.ps1) or the wheel
+    (setuptools packages), and the app package must never import it.
+    """
+    assert os.path.isfile(os.path.join(REPO_ROOT, "scripts", "benchmark_whisper.py"))
+    assert "benchmark_whisper" not in _read(SPEC)
+    assert "benchmark_whisper" not in _read(BUILD_PS1)
+
+    with open(PYPROJECT, "rb") as fh:
+        pyproject = tomllib.load(fh)
+    assert pyproject["tool"]["setuptools"]["packages"] == ["whisper_paste"]
+
+    package_dir = os.path.join(REPO_ROOT, "whisper_paste")
+    for name in os.listdir(package_dir):
+        if name.endswith(".py"):
+            assert "benchmark_whisper" not in _read(os.path.join(package_dir, name)), name
+
+
 def test_allowed_packaging_inputs_have_no_legacy_manifest_or_requirement_refs():
     paths = [
         os.path.join(REPO_ROOT, "CLAUDE.md"),
@@ -657,7 +677,7 @@ def test_launcher_template_is_pure_ascii():
 SETTINGS_SECTION = "whisper-paste"
 SETTINGS_KEYS = {
     "language", "model", "hotkey", "refine", "output", "log_transcripts",
-    "log_dir",
+    "log_dir", "beam_size", "preload", "idle_unload_minutes",
 }
 
 

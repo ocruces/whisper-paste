@@ -1,8 +1,11 @@
 """Speech-to-text transcription — supports faster-whisper (CPU) and whisper.cpp (GPU/Vulkan)."""
 
+import contextlib
+import gc
 import logging
 import os
 import threading
+import time
 
 import numpy as np
 
@@ -15,6 +18,9 @@ logger = logging.getLogger(__name__)
 _model = None
 _backend = None
 _model_lock = threading.Lock()
+# Both guarded by _model_lock (written only while it is held).
+_in_use = 0        # transcribe() calls currently running inference
+_loading = False   # True while _load_model_locked() is constructing the model
 
 
 def _resolve_faster_whisper_model():
@@ -39,20 +45,34 @@ def _resolve_faster_whisper_model():
     return model_cache.ensure_model(name)
 
 
-def _get_model():
-    global _model, _backend
+def is_loaded() -> bool:
+    """True when a model is in memory. Lock-free on purpose.
 
-    # Fast path: model already loaded, no need to acquire the lock.
-    if _model is not None:
-        return _model
+    Callers include app.on_hotkey while it holds ``app._state_lock``; taking
+    ``_model_lock`` there would invert the lock order documented on ``unload``.
+    A single reference read is atomic, and a stale answer only costs an
+    unnecessary (and harmless, because ``load`` re-checks) background load.
+    """
+    return _model is not None
 
-    with _model_lock:
-        # Re-check under the lock so only the first caller loads the model.
-        if _model is not None:
-            return _model
 
+def is_loading() -> bool:
+    """True while model weights are being loaded. Lock-free, see ``is_loaded``."""
+    return _loading
+
+
+def _load_model_locked() -> float:
+    """Load the configured model. Caller holds ``_model_lock`` and ``_model is None``.
+
+    Returns the load time in seconds. ``_model``/``_backend`` are only assigned
+    once construction succeeds, so a failed load leaves the module cleanly
+    unloaded and the next call simply tries again.
+    """
+    global _model, _backend, _loading
+    _loading = True
+    started = time.perf_counter()
+    try:
         if config.USE_GPU:
-            _backend = "whisper.cpp"
             # Reject --gpu here, *before* importing pywhispercpp: the portable
             # build ships no Vulkan-enabled pywhispercpp, so the import would
             # fail with a bare ModuleNotFoundError. This is the one chokepoint
@@ -65,46 +85,116 @@ def _get_model():
             from pywhispercpp.model import Model
 
             logger.info("Loading whisper.cpp model '%s' (GPU/Vulkan)...", config.WHISPER_MODEL)
-            _model = Model(config.WHISPER_MODEL)
-            logger.info("whisper.cpp model loaded.")
+            model = Model(config.WHISPER_MODEL)
+            backend = "whisper.cpp"
         else:
-            _backend = "faster-whisper"
             # Resolve before importing/constructing WhisperModel so an
             # unknown name cannot reach its unpinned Hugging Face fallback.
             model_ref = _resolve_faster_whisper_model()
             from faster_whisper import WhisperModel
 
             logger.info("Loading faster-whisper model '%s' on CPU...", model_ref)
-            _model = WhisperModel(
+            model = WhisperModel(
                 str(model_ref), device="cpu", compute_type="int8"
             )
-            logger.info("faster-whisper model loaded.")
+            backend = "faster-whisper"
+        _model, _backend = model, backend
+    finally:
+        _loading = False
+    elapsed = time.perf_counter() - started
+    logger.info("%s model loaded in %.2fs.", backend, elapsed)
+    return elapsed
 
-    return _model
+
+def load() -> float:
+    """Load the model if it is not already loaded.
+
+    Returns the load time in seconds, or 0.0 when the model was already in
+    memory (or another thread loaded it while this one waited for the lock).
+    """
+    with _model_lock:
+        if _model is None:
+            return _load_model_locked()
+        return 0.0
+
+
+def _get_model():
+    # Always under the lock: now that unload() can reset _model to None, the old
+    # unlocked fast path was a check-then-use race.
+    with _model_lock:
+        if _model is None:
+            _load_model_locked()
+        return _model
+
+
+def unload(can_unload=None, guard_lock=None) -> bool:
+    """Free the model. Returns True only if a model was actually released.
+
+    Refuses while any ``transcribe()`` call is running (``_in_use``) and when
+    the optional ``can_unload`` veto returns False. When ``guard_lock`` is
+    supplied (typically ``app._state_lock``), it is held continuously across
+    both the ``can_unload`` check and clearing ``_model``/``_backend`` — that
+    prevents a hotkey press from observing ``is_loaded() == True`` after the
+    veto succeeded and then having the model cleared underneath it.
+
+    Lock order: ``_model_lock`` -> ``guard_lock`` (``app._state_lock``).
+    Nothing that holds ``_state_lock`` ever takes ``_model_lock`` —
+    ``is_loaded``/``is_loading`` are lock-free for exactly that reason — so
+    this cannot deadlock.
+    """
+    global _model, _backend
+    with _model_lock:
+        if _model is None or _in_use > 0:
+            return False
+        ctx = guard_lock if guard_lock is not None else contextlib.nullcontext()
+        with ctx:
+            if can_unload is not None and not can_unload():
+                return False
+            old_model = _model
+            _model = None
+            _backend = None
+    # Release the weights outside both locks: freeing a few hundred MB is not
+    # instant and nothing else needs to wait for it.
+    del old_model
+    gc.collect()
+    logger.info("Whisper model unloaded.")
+    return True
 
 
 def transcribe(audio) -> str:
     """Transcribe a 1-D float32 numpy array (16kHz mono) and return the raw text."""
-    model = _get_model()
-
-    if _backend == "whisper.cpp":
-        # pywhispercpp's Model.transcribe accepts a float32 numpy array directly.
-        # "" means auto-detect, matching the faster-whisper branch's language=None.
-        # It has to be passed explicitly: whisper.cpp defaults params.language to
-        # "en", so omitting the kwarg silently forces English instead of detecting.
-        # "auto" is not usable here — whisper_lang_id() doesn't know it, and the
-        # binding's setter drops it, leaving "" behind anyway.
-        segments = model.transcribe(audio, language=config.WHISPER_LANGUAGE or "")
-        text = " ".join(seg.text.strip() for seg in segments)
-    else:
-        # faster-whisper accepts numpy arrays natively.
-        segments, info = model.transcribe(
-            audio,
-            language=config.WHISPER_LANGUAGE,
-            beam_size=config.BEAM_SIZE,
-            vad_filter=True,
-        )
-        text = " ".join(seg.text.strip() for seg in segments)
+    global _in_use
+    with _model_lock:
+        if _model is None:
+            _load_model_locked()
+        # Local copies: unload() may clear the globals once _in_use drops, and
+        # inference runs outside the lock so it never blocks a parallel load().
+        model, backend = _model, _backend
+        _in_use += 1
+    try:
+        if backend == "whisper.cpp":
+            # pywhispercpp's Model.transcribe accepts a float32 numpy array directly.
+            # "" means auto-detect, matching the faster-whisper branch's language=None.
+            # It has to be passed explicitly: whisper.cpp defaults params.language to
+            # "en", so omitting the kwarg silently forces English instead of detecting.
+            # "auto" is not usable here — whisper_lang_id() doesn't know it, and the
+            # binding's setter drops it, leaving "" behind anyway.
+            segments = model.transcribe(audio, language=config.WHISPER_LANGUAGE or "")
+            text = " ".join(seg.text.strip() for seg in segments)
+        else:
+            # faster-whisper accepts numpy arrays natively. Its segments are a
+            # lazy generator, so the join below is where decoding actually runs
+            # and must stay inside the _in_use window.
+            segments, info = model.transcribe(
+                audio,
+                language=config.WHISPER_LANGUAGE,
+                beam_size=config.BEAM_SIZE,
+                vad_filter=True,
+            )
+            text = " ".join(seg.text.strip() for seg in segments)
+    finally:
+        with _model_lock:
+            _in_use -= 1
 
     return text.strip()
 
@@ -115,7 +205,7 @@ def preload():
     Model-load errors propagate, but a failure of the warm-up transcription is
     logged and swallowed — it must never take the app down at startup.
     """
-    _get_model()
+    load()
     try:
         transcribe(np.zeros(8000, dtype=np.float32))
     except Exception:

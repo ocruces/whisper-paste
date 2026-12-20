@@ -6,8 +6,10 @@ its collaborators (`transcribe`, `paste_text`, `refine`, `recorder`,
 `update_tray`) plus `threading.Thread`/`threading.Timer` per test.
 """
 
+import contextlib
 import ctypes
 import logging
+import re
 import threading
 
 import pytest
@@ -43,15 +45,72 @@ class FakeRecorder:
         return self.audio
 
 
+# Targets SyncThread was asked to start while app._state_lock was held.
+_deferred_targets = []
+
+
+class DeferringLock:
+    """Stand-in for app._state_lock that runs deferred SyncThread targets on release.
+
+    In production the worker is a real thread: it runs concurrently and its
+    ``finally`` blocks on ``_state_lock`` until ``on_hotkey`` releases it.
+    Running it inline while the caller still holds the (non-reentrant) lock
+    would self-deadlock, so SyncThread queues it here instead and it runs the
+    moment the lock is released — the same ordering a real thread would see.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def acquire(self, *args, **kwargs):
+        return self._lock.acquire(*args, **kwargs)
+
+    def release(self):
+        self._lock.release()
+        while _deferred_targets and not self._lock.locked():
+            _deferred_targets.pop(0)()
+
+    def locked(self):
+        return self._lock.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
 class SyncThread:
-    """Runs the target synchronously on .start() so the worker completes inline."""
+    """Runs the target synchronously on .start() so the worker completes inline.
+
+    If started under app._state_lock it runs as soon as that lock is released
+    (see DeferringLock), still before the caller returns to the test.
+    """
 
     def __init__(self, target=None, daemon=None, **kwargs):
         self._target = target
 
     def start(self):
-        if self._target is not None:
+        if self._target is None:
+            return
+        if app._state_lock.locked():
+            _deferred_targets.append(self._target)
+        else:
             self._target()
+
+
+class RecordingThread:
+    """Records each target started; never runs it."""
+
+    started = []
+
+    def __init__(self, target=None, daemon=None, **kwargs):
+        self._target = target
+        self.daemon = daemon
+
+    def start(self):
+        RecordingThread.started.append(self._target)
 
 
 class NullThread:
@@ -72,6 +131,8 @@ class FakeTimer:
     def __init__(self, interval, function, args=None, kwargs=None):
         self.interval = interval
         self.function = function
+        self.args = tuple(args or ())
+        self.kwargs = dict(kwargs or {})
         self.cancelled = False
         self.started = False
         self.daemon = False
@@ -82,6 +143,10 @@ class FakeTimer:
 
     def cancel(self):
         self.cancelled = True
+
+    def fire(self):
+        """Run the callback the way threading.Timer would, ignoring cancel()."""
+        return self.function(*self.args, **self.kwargs)
 
 
 # --------------------------------------------------------------------------- #
@@ -98,18 +163,33 @@ def reset_app_state(monkeypatch):
     saved_hotkey = config.HOTKEY
     saved_hotkey_handle = app._hotkey_handle
     saved_hotkey_error = app._hotkey_error
+    saved_beam = config.BEAM_SIZE
+    saved_preload = config.PRELOAD_MODEL
+    saved_idle = config.IDLE_UNLOAD_MINUTES
+    saved_startup_title = app._startup_title
     app.processing = False
     app.tray_icon = None
     app._record_timer = None
+    app._idle_timer = None
+    app._idle_generation = 0
     app._shutting_down = False
     FakeTimer.instances.clear()
+    RecordingThread.started.clear()
+    _deferred_targets.clear()
     # Never let a real Timer/Thread leak from a test that forgets to patch.
     monkeypatch.setattr(app.threading, "Timer", FakeTimer)
+    monkeypatch.setattr(app, "_state_lock", DeferringLock())
     yield
     app.processing = False
     app.tray_icon = None
     app._record_timer = None
+    app._idle_timer = None
+    app._idle_generation = 0
     app._shutting_down = False
+    app._startup_title = saved_startup_title
+    config.BEAM_SIZE = saved_beam
+    config.PRELOAD_MODEL = saved_preload
+    config.IDLE_UNLOAD_MINUTES = saved_idle
     config.USE_REFINER = saved_refiner
     config.HOTKEY = saved_hotkey
     app._hotkey_handle = saved_hotkey_handle
@@ -981,3 +1061,518 @@ def test_a_windows_key_hotkey_falls_back_to_the_default(monkeypatch):
     assert registered == [config.DEFAULT_HOTKEY]
     assert config.HOTKEY == config.DEFAULT_HOTKEY
     assert app._hotkey_error
+
+
+# --------------------------------------------------------------------------- #
+# Low-RAM model lifecycle: preload=false, async load, idle unload
+# --------------------------------------------------------------------------- #
+class FakeTranscriber:
+    """Records lifecycle calls made by app.py against the transcriber module."""
+
+    def __init__(self, monkeypatch, loaded=False, loading=False):
+        self.loaded = loaded
+        self.loading = loading
+        self.load_calls = 0
+        self.preload_calls = 0
+        self.unload_calls = []
+        monkeypatch.setattr(app.transcriber, "is_loaded", lambda: self.loaded)
+        monkeypatch.setattr(app.transcriber, "is_loading", lambda: self.loading)
+        monkeypatch.setattr(app.transcriber, "load", self.load)
+        monkeypatch.setattr(app.transcriber, "preload", self.preload)
+        monkeypatch.setattr(app.transcriber, "unload", self.unload)
+
+    def load(self):
+        self.load_calls += 1
+        self.loaded = True
+        return 1.25
+
+    def preload(self):
+        self.preload_calls += 1
+        self.loaded = True
+
+    def unload(self, can_unload=None, guard_lock=None):
+        ctx = guard_lock if guard_lock is not None else contextlib.nullcontext()
+        with ctx:
+            allowed = can_unload() if can_unload is not None else True
+            self.unload_calls.append(allowed)
+            if allowed:
+                self.loaded = False
+        return allowed
+
+
+def _idle_timers():
+    return [t for t in FakeTimer.instances if t.function == app._on_idle_timeout]
+
+
+def _run_one_dictation(monkeypatch, audio="AUDIO", transcribe=lambda audio: "hi"):
+    rec = FakeRecorder(audio=audio)
+    monkeypatch.setattr(app, "recorder", rec)
+    _capture_tray(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", SyncThread)
+    monkeypatch.setattr(config, "USE_REFINER", False)
+    monkeypatch.setattr(app, "transcribe", transcribe)
+    monkeypatch.setattr(app, "paste_text", lambda text: None)
+    app.on_hotkey()  # start
+    app.on_hotkey()  # stop -> process inline
+    return rec
+
+
+def test_startup_without_preload_skips_the_model_and_is_ready(monkeypatch):
+    fake = FakeTranscriber(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", RecordingThread)
+    config.PRELOAD_MODEL = False
+    config.USE_REFINER = False
+
+    title = app._start_model_lifecycle()
+
+    assert fake.preload_calls == 0
+    assert RecordingThread.started == []
+    assert title == app._idle_title()
+    assert "Loading" not in title
+
+
+def test_startup_without_preload_still_probes_ollama_when_refining(monkeypatch):
+    fake = FakeTranscriber(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", SyncThread)
+    probes = []
+    monkeypatch.setattr(app.refiner, "probe", lambda: probes.append(True) or (True, "ok"))
+    config.PRELOAD_MODEL = False
+    config.USE_REFINER = True
+
+    app._start_model_lifecycle()
+
+    assert probes == [True]
+    assert fake.preload_calls == 0
+
+
+def test_startup_with_preload_spawns_the_preload_thread(monkeypatch):
+    FakeTranscriber(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", RecordingThread)
+    config.PRELOAD_MODEL = True
+
+    title = app._start_model_lifecycle()
+
+    assert RecordingThread.started == [app._preload_model]
+    assert "Loading model" in title
+
+
+def test_recording_start_loads_the_model_in_the_background_without_preload(monkeypatch):
+    fake = FakeTranscriber(monkeypatch)
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    _capture_tray(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", RecordingThread)
+    config.PRELOAD_MODEL = False
+
+    app.on_hotkey()
+
+    assert RecordingThread.started == [app._load_model_async]
+    RecordingThread.started[0]()
+    assert fake.load_calls == 1
+
+
+def test_recording_start_loads_in_the_background_when_idle_unload_is_on(monkeypatch):
+    FakeTranscriber(monkeypatch)
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    _capture_tray(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", RecordingThread)
+    config.PRELOAD_MODEL = True
+    config.IDLE_UNLOAD_MINUTES = 5
+
+    app.on_hotkey()
+
+    assert RecordingThread.started == [app._load_model_async]
+
+
+@pytest.mark.parametrize("loaded, loading", [(True, False), (False, True)])
+def test_recording_start_skips_the_background_load_when_not_needed(monkeypatch, loaded, loading):
+    FakeTranscriber(monkeypatch, loaded=loaded, loading=loading)
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    _capture_tray(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", RecordingThread)
+    config.PRELOAD_MODEL = False
+
+    app.on_hotkey()
+
+    assert RecordingThread.started == []
+
+
+def test_default_mode_never_loads_on_recording_start(monkeypatch):
+    """preload=true, idle_unload=0: unchanged behaviour, no extra thread."""
+    FakeTranscriber(monkeypatch)
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    _capture_tray(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", RecordingThread)
+
+    app.on_hotkey()
+
+    assert RecordingThread.started == []
+
+
+def test_mic_failure_does_not_start_a_background_load(monkeypatch):
+    FakeTranscriber(monkeypatch)
+    monkeypatch.setattr(app, "recorder", FakeRecorder(start_error=RuntimeError("no mic")))
+    _capture_tray(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", RecordingThread)
+    config.PRELOAD_MODEL = False
+    config.IDLE_UNLOAD_MINUTES = 5
+
+    app.on_hotkey()
+
+    assert RecordingThread.started == []
+    assert FakeTimer.instances == []
+
+
+def test_async_load_failure_is_logged_not_raised(monkeypatch, caplog):
+    def boom():
+        raise RuntimeError("weights missing")
+
+    monkeypatch.setattr(app.transcriber, "load", boom)
+
+    with caplog.at_level("ERROR", logger="whisper-paste"):
+        app._load_model_async()
+
+    assert "Background model load failed" in caplog.text
+
+
+def test_async_load_logs_its_duration(monkeypatch, caplog):
+    FakeTranscriber(monkeypatch)
+
+    with caplog.at_level("INFO", logger="whisper-paste"):
+        app._load_model_async()
+
+    assert "Async model load finished in 1.25s." in caplog.text
+
+
+def test_preload_arms_the_idle_timer_when_idle_unload_is_on(monkeypatch):
+    FakeTranscriber(monkeypatch)
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    config.USE_REFINER = False
+    config.IDLE_UNLOAD_MINUTES = 5
+
+    app._preload_model()
+
+    timers = _idle_timers()
+    assert len(timers) == 1
+    assert timers[0].interval == 300.0
+    assert timers[0].started is True
+    assert timers[0].daemon is True
+    assert app._idle_timer is timers[0]
+
+
+def test_preload_does_not_arm_the_idle_timer_by_default(monkeypatch):
+    FakeTranscriber(monkeypatch)
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    config.USE_REFINER = False
+
+    app._preload_model()
+
+    assert _idle_timers() == []
+    assert app._idle_timer is None
+
+
+def test_preload_does_not_arm_the_idle_timer_or_clobber_tray_mid_recording(monkeypatch):
+    """M1 regression: preload finishing mid-recording must keep the Recording tooltip."""
+    FakeTranscriber(monkeypatch)
+    rec = FakeRecorder()
+    rec._recording = True
+    monkeypatch.setattr(app, "recorder", rec)
+    tray = FakeTrayIcon()
+    app.tray_icon = tray
+    app.update_tray("recording")
+    recording_title = tray.title
+    config.USE_REFINER = False
+    config.IDLE_UNLOAD_MINUTES = 5
+
+    app._preload_model()
+
+    assert _idle_timers() == []
+    assert tray.title == recording_title
+
+
+def test_preload_error_and_delayed_probe_do_not_clobber_active_tray(monkeypatch):
+    """M1 regression: preload error or late Ollama probe never overwrites active state."""
+    rec = FakeRecorder()
+    monkeypatch.setattr(app, "recorder", rec)
+    tray = FakeTrayIcon()
+    app.tray_icon = tray
+
+    def failing_preload():
+        rec._recording = True
+        app.update_tray("recording")
+        raise RuntimeError("weights missing")
+
+    def slow_probe():
+        # Still recording when the probe returns.
+        return (True, "ok")
+
+    monkeypatch.setattr(app.transcriber, "preload", failing_preload)
+    monkeypatch.setattr(app.refiner, "probe", slow_probe)
+    config.USE_REFINER = True
+
+    app._preload_model()
+
+    assert "Recording" in tray.title
+
+    # Also verify _sync_startup_title during processing and after shutdown.
+    rec._recording = False
+    app.processing = True
+    app.update_tray("processing")
+    processing_title = tray.title
+    app._sync_startup_title()
+    assert tray.title == processing_title
+
+
+def test_background_load_thread_start_failure_does_not_escape_on_hotkey(monkeypatch, caplog):
+    """M6 regression: thread exhaustion must not leak out of the keyboard hook."""
+    FakeTranscriber(monkeypatch, loaded=False, loading=False)
+    rec = FakeRecorder()
+    monkeypatch.setattr(app, "recorder", rec)
+    _capture_tray(monkeypatch)
+    config.PRELOAD_MODEL = False
+
+    class ExplodingThread:
+        def __init__(self, target=None, daemon=None, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(app.threading, "Thread", ExplodingThread)
+
+    with caplog.at_level("ERROR", logger="whisper-paste"):
+        app.on_hotkey()
+
+    assert rec.is_recording is True
+    assert "Failed to start background model load" in caplog.text
+
+
+def test_preload_logs_its_duration(monkeypatch, caplog):
+    FakeTranscriber(monkeypatch)
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    config.USE_REFINER = False
+
+    with caplog.at_level("INFO", logger="whisper-paste"):
+        app._preload_model()
+
+    assert re.search(r"Model preloaded and ready in \d+\.\d\ds\.", caplog.text)
+
+
+@pytest.mark.parametrize("audio, transcribe", [
+    ("AUDIO", lambda audio: "hi"),
+    (None, lambda audio: "hi"),
+    ("AUDIO", lambda audio: ""),
+    ("AUDIO", lambda audio: (_ for _ in ()).throw(RuntimeError("boom"))),
+], ids=["pasted", "no-audio", "no-speech", "error"])
+def test_processing_completion_arms_the_idle_timer(monkeypatch, audio, transcribe):
+    FakeTranscriber(monkeypatch, loaded=True)
+    config.IDLE_UNLOAD_MINUTES = 0.5
+
+    _run_one_dictation(monkeypatch, audio=audio, transcribe=transcribe)
+
+    assert app.processing is False
+    timers = _idle_timers()
+    assert len(timers) == 1
+    assert timers[0].interval == 30.0
+    assert timers[0].started is True
+
+
+def test_processing_completion_does_not_arm_by_default(monkeypatch):
+    FakeTranscriber(monkeypatch, loaded=True)
+
+    _run_one_dictation(monkeypatch)
+
+    assert _idle_timers() == []
+
+
+def test_idle_timeout_unloads_when_idle(monkeypatch):
+    fake = FakeTranscriber(monkeypatch, loaded=True)
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    config.IDLE_UNLOAD_MINUTES = 5
+    with app._state_lock:
+        app._arm_idle_timer()
+    timer = _idle_timers()[-1]
+
+    timer.fire()
+
+    assert fake.unload_calls == [True]
+    assert fake.loaded is False
+    assert app._idle_timer is None
+
+
+def test_recording_start_cancels_the_idle_timer(monkeypatch):
+    fake = FakeTranscriber(monkeypatch, loaded=True)
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    _capture_tray(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", RecordingThread)
+    config.IDLE_UNLOAD_MINUTES = 5
+    with app._state_lock:
+        app._arm_idle_timer()
+    timer = _idle_timers()[-1]
+
+    app.on_hotkey()  # start recording
+    assert timer.cancelled is True
+    assert app._idle_timer is None
+
+    timer.fire()  # a late fire of the cancelled timer
+    assert fake.unload_calls == []
+    assert fake.loaded is True
+
+
+def test_a_stale_generation_is_a_noop(monkeypatch):
+    fake = FakeTranscriber(monkeypatch, loaded=True)
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    config.IDLE_UNLOAD_MINUTES = 5
+    with app._state_lock:
+        app._arm_idle_timer()
+    stale = _idle_timers()[-1]
+    with app._state_lock:
+        app._arm_idle_timer()  # re-armed: the first timer is now stale
+    current = _idle_timers()[-1]
+
+    stale.fire()
+    assert fake.unload_calls == []
+    assert app._idle_timer is current
+
+    current.fire()
+    assert fake.unload_calls == [True]
+
+
+@pytest.mark.parametrize("state", ["recording", "processing", "shutting_down"])
+def test_idle_timeout_never_unloads_while_busy(monkeypatch, state):
+    fake = FakeTranscriber(monkeypatch, loaded=True)
+    rec = FakeRecorder()
+    monkeypatch.setattr(app, "recorder", rec)
+    config.IDLE_UNLOAD_MINUTES = 5
+    with app._state_lock:
+        app._arm_idle_timer()
+    timer = _idle_timers()[-1]
+    if state == "recording":
+        rec._recording = True
+    elif state == "processing":
+        app.processing = True
+    else:
+        app._shutting_down = True
+
+    timer.fire()
+
+    assert fake.unload_calls == []
+    assert fake.loaded is True
+
+
+def test_the_unload_veto_rechecks_state_atomically(monkeypatch):
+    """H2 regression: recording cannot start between the veto and _model = None."""
+    real_thread = threading.Thread
+    rec = FakeRecorder()
+    monkeypatch.setattr(app, "recorder", rec)
+    _capture_tray(monkeypatch)
+    monkeypatch.setattr(app.threading, "Thread", RecordingThread)
+    config.IDLE_UNLOAD_MINUTES = 5
+
+    # Use real transcriber.unload + a real threading.Lock for _state_lock so a
+    # concurrent hotkey attempt genuinely blocks until _model is cleared.
+    real_lock = threading.Lock()
+    monkeypatch.setattr(app, "_state_lock", real_lock)
+    monkeypatch.setattr(app.transcriber, "_model", object())
+    monkeypatch.setattr(app.transcriber, "_backend", "faster-whisper")
+    monkeypatch.setattr(app.transcriber, "_in_use", 0)
+
+    veto_entered = threading.Event()
+    release_veto = threading.Event()
+    orig_check = app._is_idle_for_generation_locked
+
+    def blocking_check(gen):
+        veto_entered.set()
+        assert release_veto.wait(5)
+        return orig_check(gen)
+
+    monkeypatch.setattr(app, "_is_idle_for_generation_locked", blocking_check)
+    with app._state_lock:
+        app._arm_idle_timer()
+    timer = _idle_timers()[-1]
+
+    unload_thread = real_thread(target=timer.fire)
+    hotkey_thread = real_thread(target=app.on_hotkey)
+    unload_thread.start()
+    assert veto_entered.wait(5)
+
+    # Start hotkey while unload holds _state_lock at the veto: hotkey must block
+    # until unload finishes clearing _model, then see is_loaded() == False and
+    # schedule the background reload.
+    hotkey_thread.start()
+    release_veto.set()
+    unload_thread.join(5)
+    hotkey_thread.join(5)
+    assert not unload_thread.is_alive()
+    assert not hotkey_thread.is_alive()
+
+    assert rec.is_recording is True
+    assert app.transcriber.is_loaded() is False
+    assert RecordingThread.started == [app._load_model_async]
+
+
+def test_idle_timeout_survives_an_unload_error(monkeypatch, caplog):
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    config.IDLE_UNLOAD_MINUTES = 5
+
+    def boom(can_unload=None, guard_lock=None):
+        raise RuntimeError("free failed")
+
+    monkeypatch.setattr(app.transcriber, "unload", boom)
+    with app._state_lock:
+        app._arm_idle_timer()
+
+    with caplog.at_level("ERROR", logger="whisper-paste"):
+        _idle_timers()[-1].fire()  # must not raise out of the timer thread
+
+    assert "Idle model unload failed" in caplog.text
+
+
+def test_shutdown_cancels_both_timers_and_blocks_late_callbacks(monkeypatch):
+    """M2 regression: late record timer, late idle timer, and queued hotkey no-op after shutdown."""
+    fake = FakeTranscriber(monkeypatch, loaded=True)
+    rec = FakeRecorder()
+    rec._recording = True
+    monkeypatch.setattr(app, "recorder", rec)
+    monkeypatch.setattr(app.keyboard, "unhook_all", lambda: None)
+    monkeypatch.setattr(app.threading, "Thread", RecordingThread)
+    config.IDLE_UNLOAD_MINUTES = 5
+    with app._state_lock:
+        app._start_record_timer()
+        app._arm_idle_timer()
+    record_timer = app._record_timer
+    idle_timer = app._idle_timer
+
+    app._shutdown()
+
+    assert record_timer.cancelled is True
+    assert idle_timer.cancelled is True
+    assert app._record_timer is None
+    assert app._idle_timer is None
+
+    # Late idle timer fire after shutdown must not unload.
+    idle_timer.fire()
+    assert fake.unload_calls == []
+
+    # Late record timeout after shutdown must not start processing.
+    record_timer.fire()
+    assert app.processing is False
+    assert RecordingThread.started == []
+
+    # Queued hotkey after shutdown must neither stop nor start a new recording.
+    app.on_hotkey()
+    assert app.processing is False
+    rec._recording = False
+    app.on_hotkey()
+    assert rec.start_calls == 0
+    assert app._record_timer is None
+
+
+def test_idle_timer_is_not_armed_after_shutdown(monkeypatch):
+    monkeypatch.setattr(app, "recorder", FakeRecorder())
+    config.IDLE_UNLOAD_MINUTES = 5
+    app._shutting_down = True
+
+    with app._state_lock:
+        app._arm_idle_timer()
+
+    assert _idle_timers() == []

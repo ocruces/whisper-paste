@@ -25,6 +25,7 @@ from whisper_paste import settings
 _CONFIG_KEYS = (
     "USE_REFINER", "USE_GPU", "USE_CLIPBOARD", "WHISPER_LANGUAGE",
     "WHISPER_MODEL", "HOTKEY", "LOG_DIR", "LOG_TRANSCRIPTS",
+    "BEAM_SIZE", "PRELOAD_MODEL", "IDLE_UNLOAD_MINUTES",
 )
 
 
@@ -542,6 +543,162 @@ def test_configure_reports_a_missing_explicit_config_without_dying(tmp_path):
 
     assert result.error is not None
     assert config.WHISPER_MODEL == "small"
+
+
+# --------------------------------------------------------------------------- #
+# Low-resource tuning: beam_size, preload, idle_unload_minutes
+# --------------------------------------------------------------------------- #
+def test_low_resource_keys_reach_their_config_globals(tmp_path):
+    ini = _ini(tmp_path, (
+        "[whisper-paste]\n"
+        "beam_size = 1\n"
+        "preload = false\n"
+        "idle_unload_minutes = 5\n"
+    ))
+
+    result = settings.load_and_apply(str(ini))
+
+    assert result.warnings == []
+    assert config.BEAM_SIZE == 1
+    assert config.PRELOAD_MODEL is False
+    assert config.IDLE_UNLOAD_MINUTES == 5
+
+
+def test_low_resource_keys_accept_hyphen_spellings(tmp_path):
+    ini = _ini(tmp_path, (
+        "[whisper-paste]\n"
+        "beam-size = 2\n"
+        "idle-unload-minutes = 0.5\n"
+    ))
+
+    result = settings.load_and_apply(str(ini))
+
+    assert result.warnings == []
+    assert config.BEAM_SIZE == 2
+    assert config.IDLE_UNLOAD_MINUTES == 0.5
+
+
+@pytest.mark.parametrize("text", ["0", "-2", "abc", "1.5", "", "true"])
+def test_invalid_beam_size_warns_and_keeps_the_default(tmp_path, text):
+    result = settings.load_and_apply(
+        str(_ini(tmp_path, f"[whisper-paste]\nbeam_size = {text}\n"))
+    )
+
+    assert config.BEAM_SIZE == 5
+    assert result.error is None
+    assert "BEAM_SIZE" not in result.values
+    assert any("beam_size" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize("text", ["maybe", ""])
+def test_invalid_preload_warns_and_keeps_the_default(tmp_path, text):
+    result = settings.load_and_apply(
+        str(_ini(tmp_path, f"[whisper-paste]\npreload = {text}\n"))
+    )
+
+    assert config.PRELOAD_MODEL is True
+    assert any("preload" in w for w in result.warnings)
+
+
+@pytest.mark.parametrize("text", ["-5", "abc", "nan", "inf", "-inf", "", "yes"])
+def test_invalid_idle_unload_minutes_warns_and_keeps_the_default(tmp_path, text):
+    result = settings.load_and_apply(
+        str(_ini(tmp_path, f"[whisper-paste]\nidle_unload_minutes = {text}\n"))
+    )
+
+    assert config.IDLE_UNLOAD_MINUTES == 0
+    assert result.error is None
+    assert any("idle_unload_minutes" in w for w in result.warnings)
+
+
+def test_parsers_are_shared_with_the_cli():
+    """app._apply_args reuses these, so the two inputs cannot drift."""
+    assert settings.parse_beam_size(" 3 ") == 3
+    assert settings.parse_idle_unload_minutes("2.5") == 2.5
+    with pytest.raises(ValueError):
+        settings.parse_beam_size("0")
+    with pytest.raises(ValueError):
+        settings.parse_idle_unload_minutes("nan")
+
+
+def test_ini_preload_false_survives_a_bare_command_line_and_loses_to_preload(tmp_path):
+    ini = _ini(tmp_path, "[whisper-paste]\npreload = false\n")
+
+    app._configure(["--config", str(ini)])
+    assert config.PRELOAD_MODEL is False
+
+    app._configure(["--config", str(ini), "--preload"])
+    assert config.PRELOAD_MODEL is True
+
+
+def test_cli_no_preload_beats_ini_preload_true(tmp_path):
+    ini = _ini(tmp_path, "[whisper-paste]\npreload = true\n")
+
+    app._configure(["--config", str(ini), "--no-preload"])
+
+    assert config.PRELOAD_MODEL is False
+
+
+def test_ini_beam_size_survives_a_bare_command_line_and_loses_to_the_flag(tmp_path):
+    ini = _ini(tmp_path, "[whisper-paste]\nbeam_size = 1\n")
+
+    app._configure(["--config", str(ini)])
+    assert config.BEAM_SIZE == 1
+
+    app._configure(["--config", str(ini), "--beam-size", "3"])
+    assert config.BEAM_SIZE == 3
+
+
+def test_ini_idle_unload_survives_a_bare_command_line_and_loses_to_the_flag(tmp_path):
+    ini = _ini(tmp_path, "[whisper-paste]\nidle_unload_minutes = 10\n")
+
+    app._configure(["--config", str(ini)])
+    assert config.IDLE_UNLOAD_MINUTES == 10
+
+    app._configure(["--config", str(ini), "--idle-unload", "0"])
+    assert config.IDLE_UNLOAD_MINUTES == 0
+
+
+def test_invalid_cli_values_become_settings_warnings_not_errors(tmp_path, monkeypatch):
+    """Reported by _report_settings after logging exists — never as a dialog."""
+    shown = []
+    monkeypatch.setattr(app, "_message_box", lambda text, **kw: shown.append(text))
+    ini = _ini(tmp_path, "[whisper-paste]\nbeam_size = 2\nidle_unload_minutes = 3\n")
+
+    result = app._configure(["--config", str(ini), "--beam-size", "0",
+                             "--idle-unload", "-1"])
+
+    assert result.error is None
+    assert config.BEAM_SIZE == 5
+    assert config.IDLE_UNLOAD_MINUTES == 0
+    assert any("--beam-size" in w for w in result.warnings)
+    assert any("--idle-unload" in w for w in result.warnings)
+    assert shown == []
+
+
+def test_oversized_beam_size_in_ini_warns_without_discarding_other_keys(tmp_path):
+    """M5 regression: >4300-digit integer hits Python's int_max_str_digits limit."""
+    huge = "9" * 5000
+    ini = _ini(tmp_path, f"[whisper-paste]\nlanguage = es\nbeam_size = {huge}\n")
+
+    result = settings.load_and_apply(str(ini))
+
+    assert result.error is None
+    assert config.WHISPER_LANGUAGE == "es"
+    assert config.BEAM_SIZE == 5
+    assert any("beam_size" in w for w in result.warnings)
+
+
+def test_oversized_idle_unload_minutes_in_ini_warns_and_keeps_default(tmp_path):
+    """M4 regression: values above MAX_IDLE_UNLOAD_MINUTES must not overflow Timer."""
+    ini = _ini(tmp_path, "[whisper-paste]\nlanguage = es\nidle_unload_minutes = 72000\n")
+
+    result = settings.load_and_apply(str(ini))
+
+    assert result.error is None
+    assert config.WHISPER_LANGUAGE == "es"
+    assert config.IDLE_UNLOAD_MINUTES == 0
+    assert any("idle_unload_minutes" in w for w in result.warnings)
 
 
 # --------------------------------------------------------------------------- #

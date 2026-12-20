@@ -7,6 +7,7 @@ happened to be cloned. These tests pin both behaviours.
 
 import logging
 import os
+import re
 
 import pytest
 
@@ -55,13 +56,17 @@ def restore_logging():
     config.LOG_TRANSCRIPTS = saved_log_transcripts
 
 
-def _run_pipeline(monkeypatch, transcript, level):
-    """Run process_recording with fake collaborators; return the log messages."""
+def _run_pipeline(monkeypatch, transcript, level, refined=None):
+    """Run process_recording with fake collaborators; return the log messages.
+
+    With `refined` set, refinement is enabled and returns that text.
+    """
     monkeypatch.setattr(app, "recorder", _FakeRecorder())
     monkeypatch.setattr(app, "transcribe", lambda audio: transcript)
     monkeypatch.setattr(app, "paste_text", lambda text: None)
     monkeypatch.setattr(app, "update_tray", lambda state, tooltip=None: None)
-    monkeypatch.setattr(config, "USE_REFINER", False)
+    monkeypatch.setattr(config, "USE_REFINER", refined is not None)
+    monkeypatch.setattr(app, "refine", lambda text: refined)
 
     logger = logging.getLogger("whisper-paste")
     handler = _Capture()
@@ -122,6 +127,45 @@ def test_transcript_text_is_not_logged_by_default(monkeypatch):
     assert not any(secret in m for m in messages)
     # Metadata is still logged so the pipeline stays debuggable.
     assert any("chars" in m for m in messages)
+
+
+def test_stage_timings_are_logged_with_durations_and_char_counts(monkeypatch):
+    messages = _run_pipeline(monkeypatch, "hello world", level=logging.INFO)
+
+    assert any(re.fullmatch(r"Transcript ready \(11 chars, \d+\.\d\ds\)\.", m) for m in messages)
+    assert any(re.fullmatch(r"Text pasted \(11 chars, \d+\.\d\ds\)\.", m) for m in messages)
+    assert any(re.fullmatch(
+        r"Pipeline timing: transcribe=\d+\.\d\ds, refine=skipped, "
+        r"paste=\d+\.\d\ds, total=\d+\.\d\ds \(11 chars\)\.", m) for m in messages)
+    assert not any(m.startswith("Refined transcript") for m in messages)
+
+
+def test_refinement_timing_is_logged_when_enabled(monkeypatch):
+    messages = _run_pipeline(monkeypatch, "um hello world", level=logging.INFO,
+                             refined="Hello, world.")
+
+    assert any(re.fullmatch(r"Refined transcript \(13 chars, \d+\.\d\ds\)\.", m) for m in messages)
+    assert any(re.fullmatch(r"Text pasted \(13 chars, \d+\.\d\ds\)\.", m) for m in messages)
+    assert any(re.search(r"refine=\d+\.\d\ds,", m) for m in messages)
+
+
+def test_timing_logs_never_contain_transcript_text(monkeypatch):
+    raw = "my banking password is hunter two"
+    refined = "My banking password is Hunter Two."
+
+    handler = _Capture()
+    logging.getLogger("whisper-paste").addHandler(handler)
+    try:
+        _run_pipeline(monkeypatch, raw, level=logging.INFO, refined=refined)
+    finally:
+        logging.getLogger("whisper-paste").removeHandler(handler)
+
+    info = [r.getMessage() for r in handler.records if r.levelno >= logging.INFO]
+    assert any("Pipeline timing" in m for m in info)
+    for message in info:
+        assert raw not in message
+        assert refined not in message
+        assert "hunter" not in message.lower()
 
 
 def test_transcript_text_is_logged_when_explicitly_enabled(monkeypatch):

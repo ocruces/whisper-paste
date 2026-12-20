@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from logging.handlers import RotatingFileHandler
 
 import keyboard
@@ -46,6 +47,13 @@ _resume_lock = threading.Lock()
 
 # Safety-cap timer that force-stops a recording after config.MAX_RECORD_SECONDS.
 _record_timer = None
+
+# Idle-unload timer (config.IDLE_UNLOAD_MINUTES > 0 only) and its generation
+# counter, both guarded by _state_lock. Every cancel bumps the generation, so a
+# timer that already fired and is waiting for the lock recognises itself as
+# stale — Timer.cancel() cannot stop a callback that has already started.
+_idle_timer = None
+_idle_generation = 0
 
 # Tray title reflecting model-load progress; updated by the preload thread.
 _startup_title = "Dictation — Loading model…"
@@ -227,6 +235,91 @@ def _cancel_record_timer():
         _record_timer = None
 
 
+def _cancel_idle_timer():
+    """Cancel the idle-unload timer and invalidate any in-flight fire.
+
+    Caller holds ``_state_lock``.
+    """
+    global _idle_timer, _idle_generation
+    _idle_generation += 1
+    if _idle_timer is not None:
+        _idle_timer.cancel()
+        _idle_timer = None
+
+
+def _arm_idle_timer():
+    """(Re)start the idle-unload countdown. Caller holds ``_state_lock``.
+
+    A no-op unless ``config.IDLE_UNLOAD_MINUTES > 0`` and the app is not
+    shutting down. ``_cancel_idle_timer`` runs first, so at most one countdown
+    exists and only the newest generation can unload.
+    """
+    global _idle_timer
+    _cancel_idle_timer()
+    if config.IDLE_UNLOAD_MINUTES <= 0 or _shutting_down:
+        return
+    delay = min(config.IDLE_UNLOAD_MINUTES * 60.0, threading.TIMEOUT_MAX)
+    timer = threading.Timer(delay, _on_idle_timeout, args=(_idle_generation,))
+    timer.daemon = True
+    _idle_timer = timer
+    timer.start()
+
+
+def _is_idle_for_generation_locked(generation):
+    """True when the app is idle and `generation` is still the current countdown.
+
+    Caller MUST hold ``_state_lock``. Passed to ``transcriber.unload`` alongside
+    ``guard_lock=_state_lock``, so ``_model_lock`` -> ``_state_lock`` are both
+    held across the final idle check and clearing ``transcriber._model`` —
+    preventing a hotkey from seeing ``is_loaded() == True`` right before the
+    model is dropped.
+    """
+    return (generation == _idle_generation and not _shutting_down
+            and not processing and not recorder.is_recording)
+
+
+def _on_idle_timeout(generation):
+    """Idle-unload timer callback (timer thread). Never raises."""
+    global _idle_timer
+    with _state_lock:
+        if generation != _idle_generation:
+            return  # cancelled or superseded while this fire waited for the lock
+        _idle_timer = None
+        if _shutting_down or processing or recorder.is_recording:
+            return
+    # Outside _state_lock: unload takes _model_lock first and then re-acquires
+    # _state_lock via guard_lock across the veto and model detachment.
+    try:
+        if transcriber.unload(
+            can_unload=lambda: _is_idle_for_generation_locked(generation),
+            guard_lock=_state_lock,
+        ):
+            logger.info("Model unloaded after %s idle minute(s).",
+                        config.IDLE_UNLOAD_MINUTES)
+    except Exception:
+        logger.exception("Idle model unload failed")
+
+
+def _low_ram_mode():
+    """True when the model may be absent when a recording starts."""
+    return not config.PRELOAD_MODEL or config.IDLE_UNLOAD_MINUTES > 0
+
+
+def _load_model_async():
+    """Load the model while the user is still speaking. Never raises.
+
+    A failure is only logged: process_recording's transcribe() retries the load
+    and surfaces the error in the tray tooltip if it fails again.
+    """
+    try:
+        elapsed = transcriber.load()
+    except Exception:
+        logger.exception("Background model load failed (will retry on transcription)")
+        return
+    if elapsed > 0:
+        logger.info("Async model load finished in %.2fs.", elapsed)
+
+
 def _begin_processing():
     """Flip recording -> processing and spawn the worker.
 
@@ -237,6 +330,7 @@ def _begin_processing():
     global processing
     processing = True
     _cancel_record_timer()
+    _cancel_idle_timer()
     update_tray("processing")
     logger.info("Recording stopped. Processing...")
     threading.Thread(target=process_recording, daemon=True).start()
@@ -245,6 +339,8 @@ def _begin_processing():
 def _on_record_timeout():
     """Auto-stop callback: process the recording if it is still in progress."""
     with _state_lock:
+        if _shutting_down:
+            return
         if recorder.is_recording and not processing:
             logger.info("Max recording time (%ss) reached — auto-stopping.",
                         config.MAX_RECORD_SECONDS)
@@ -254,8 +350,8 @@ def _on_record_timeout():
 def on_hotkey():
     """Handle the global hotkey press."""
     with _state_lock:
-        if processing:
-            return  # ignore while processing a previous recording
+        if _shutting_down or processing:
+            return  # ignore while shutting down or processing a previous recording
 
         if not recorder.is_recording:
             # Start recording. A mic failure must leave us cleanly idle.
@@ -268,16 +364,37 @@ def on_hotkey():
                 logger.exception("Failed to start recording")
                 update_tray("idle", tooltip=f"{_label()} — Mic unavailable (in use?). Ready.")
                 return
+            _cancel_idle_timer()
             _start_record_timer()
             update_tray("recording")
             logger.info("Recording started...")
+            # Overlap the model load with speech. is_loaded()/is_loading() are
+            # lock-free, so this never takes the model lock under _state_lock;
+            # a stale answer at worst spawns a load() that finds it loaded.
+            # Guarded against thread-creation errors: nothing may escape the
+            # low-level keyboard hook, and transcribe() loads synchronously as
+            # fallback.
+            if (_low_ram_mode() and not transcriber.is_loaded()
+                    and not transcriber.is_loading()):
+                try:
+                    threading.Thread(target=_load_model_async, daemon=True).start()
+                except Exception:
+                    logger.exception(
+                        "Failed to start background model load (will load on transcription)"
+                    )
         else:
             _begin_processing()
 
 
 def process_recording():
-    """Transcribe, refine, and paste the recorded audio (runs off the lock)."""
+    """Transcribe, refine, and paste the recorded audio (runs off the lock).
+
+    Stage timings are logged at INFO as durations and character counts only —
+    never text. The transcribe time includes waiting for a model load still in
+    progress (low-RAM mode), which is exactly the latency the user feels.
+    """
     global processing
+    started = time.perf_counter()
     try:
         audio = recorder.stop()
         if audio is None:
@@ -285,10 +402,12 @@ def process_recording():
             update_tray("idle")
             return
 
+        stage = time.perf_counter()
         raw_text = transcribe(audio)
+        transcribe_s = time.perf_counter() - stage
         # Content only at DEBUG (--log-transcripts): the log file is durable and
         # would otherwise accumulate everything ever dictated in plaintext.
-        logger.info("Transcript ready (%d chars).", len(raw_text))
+        logger.info("Transcript ready (%d chars, %.2fs).", len(raw_text), transcribe_s)
         logger.debug("Raw transcript: %s", raw_text)
 
         if not raw_text:
@@ -298,22 +417,37 @@ def process_recording():
 
         # Refine with LLM (only if --refine was passed)
         if config.USE_REFINER:
+            stage = time.perf_counter()
             cleaned_text = refine(raw_text)
-            logger.info("Refined transcript (%d chars).", len(cleaned_text))
+            refine_s = time.perf_counter() - stage
+            logger.info("Refined transcript (%d chars, %.2fs).", len(cleaned_text), refine_s)
             logger.debug("Refined text: %s", cleaned_text)
+            refine_info = f"{refine_s:.2f}s"
         else:
             cleaned_text = raw_text
+            refine_info = "skipped"
 
         # Paste at cursor
+        stage = time.perf_counter()
         paste_text(cleaned_text)
-        logger.info("Text pasted.")
+        paste_s = time.perf_counter() - stage
+        logger.info("Text pasted (%d chars, %.2fs).", len(cleaned_text), paste_s)
+        logger.info(
+            "Pipeline timing: transcribe=%.2fs, refine=%s, paste=%.2fs, total=%.2fs (%d chars).",
+            transcribe_s, refine_info, paste_s, time.perf_counter() - started,
+            len(cleaned_text),
+        )
         update_tray("idle")
 
     except Exception as e:
         logger.exception("Error during processing")
         update_tray("idle", tooltip=f"{_label()} — Error: {e} (Ready)")
     finally:
-        processing = False
+        with _state_lock:
+            processing = False
+            # Every completed dictation (pasted, empty or failed) restarts the
+            # idle countdown; a no-op unless IDLE_UNLOAD_MINUTES > 0.
+            _arm_idle_timer()
 
 
 def _shutdown():
@@ -321,12 +455,16 @@ def _shutdown():
 
     Idempotent (safe to call twice) and thread-safe to call from the console
     handler's OS thread — pystray's ``Icon.stop()`` may be called from any
-    thread. Unhooks the global hotkey and stops the tray icon.
+    thread. Cancels the auto-stop and idle-unload timers, unhooks the global
+    hotkey and stops the tray icon.
     """
     global _shutting_down
-    if _shutting_down:
-        return
-    _shutting_down = True
+    with _state_lock:
+        if _shutting_down:
+            return
+        _shutting_down = True
+        _cancel_record_timer()
+        _cancel_idle_timer()
     try:
         keyboard.unhook_all()
     except Exception:
@@ -549,34 +687,80 @@ def _setup_logging():
     logger.info("Logging to %s", log_path)
 
 
+def _probe_ollama():
+    """Surface a missing Ollama server / unpulled model at startup. Never raises.
+
+    Better now than silently pasting raw transcripts at the first dictation.
+    This only detects misconfiguration — anything listening on the port can
+    claim to be Ollama, which is why refiner.refine validates the response.
+    """
+    try:
+        ok, message = refiner.probe()
+    except Exception:
+        logger.exception("Ollama check failed")
+    else:
+        if ok:
+            logger.info("Ollama check: %s", message)
+        else:
+            logger.warning("Ollama check: %s", message)
+
+
+def _sync_startup_title():
+    """Publish ``_startup_title`` to the tray only while still idle and running.
+
+    Runs under ``_state_lock`` so preload completion (or an Ollama probe) can
+    never overwrite an active Recording or Processing tooltip.
+    """
+    with _state_lock:
+        if _shutting_down or processing or recorder.is_recording:
+            return
+        _set_tray_title(_startup_title)
+
+
 def _preload_model():
     """Load the whisper model in the background so the first dictation is fast."""
     global _startup_title
+    started = time.perf_counter()
     try:
         transcriber.preload()
-        _startup_title = _idle_title()
-        logger.info("Model preloaded and ready.")
+        logger.info("Model preloaded and ready in %.2fs.", time.perf_counter() - started)
+        with _state_lock:
+            _startup_title = _idle_title()
+            # A dictation started during the preload re-arms the countdown
+            # itself when it finishes, so only arm here when truly idle.
+            if not _shutting_down and not processing and not recorder.is_recording:
+                _arm_idle_timer()
     except Exception as e:
-        _startup_title = _fit_tooltip(f"{_label()} — Model load error: {e}")
+        with _state_lock:
+            _startup_title = _fit_tooltip(f"{_label()} — Model load error: {e}")
         logger.exception("Model preload failed (will retry on first use)")
 
     if config.USE_REFINER:
-        # Surface a missing Ollama server / unpulled model now instead of
-        # silently pasting raw transcripts at the first dictation. This only
-        # detects misconfiguration — anything listening on the port can claim
-        # to be Ollama, which is why refiner.refine validates the response.
-        try:
-            ok, message = refiner.probe()
-        except Exception:
-            logger.exception("Ollama check failed")
-        else:
-            if ok:
-                logger.info("Ollama check: %s", message)
-            else:
-                logger.warning("Ollama check: %s", message)
+        _probe_ollama()
     # The tray may not have been created yet when this runs; _set_tray_title
     # guards for that, and main() re-syncs the title after creating the icon.
-    _set_tray_title(_startup_title)
+    _sync_startup_title()
+
+
+def _start_model_lifecycle():
+    """Start the startup model work chosen by config.PRELOAD_MODEL.
+
+    Returns the initial tray title. With preload on (the default) the model
+    loads on a daemon thread while the tray comes up. With it off the tray is
+    Ready immediately and the model loads when the first recording starts
+    (on_hotkey); the Ollama probe still runs so a broken --refine setup is
+    reported at startup either way.
+    """
+    global _startup_title
+    if config.PRELOAD_MODEL:
+        _startup_title = f"{_label()} — Loading model…"
+        threading.Thread(target=_preload_model, daemon=True).start()
+    else:
+        _startup_title = _idle_title()
+        logger.info("Model preload disabled — the model loads when recording starts.")
+        if config.USE_REFINER:
+            threading.Thread(target=_probe_ollama, daemon=True).start()
+    return _startup_title
 
 
 def _build_parser():
@@ -629,16 +813,59 @@ def _build_parser():
              "durable, so this keeps a permanent plaintext record of everything "
              "you dictate.",
     )
+    # Low-resource tuning. Values are taken as text and validated in
+    # _apply_args with the same parsers the settings file uses, so a bad value
+    # degrades to a logged warning instead of argparse's exit code 2 — which a
+    # double-clicked exe would show as "the app did not start".
+    parser.add_argument(
+        "--beam-size", type=str, default=None, metavar="N",
+        help=f"Beam search width (default: {config.DEFAULT_BEAM_SIZE}). "
+             "1 is faster on older/slower CPUs.",
+    )
+    parser.add_argument(
+        "--preload", action=argparse.BooleanOptionalAction, default=None,
+        help="Load the model at startup (default). --no-preload loads it on "
+             "the first recording instead, saving RAM while idle.",
+    )
+    parser.add_argument(
+        "--idle-unload", type=str, default=None, metavar="MINUTES",
+        help="Free the model after this many minutes without dictation "
+             "(default: 0 = never).",
+    )
     return parser
 
 
-def _apply_args(args):
+def _apply_validated(args_value, flag, parse, attribute, default, warnings):
+    """Apply one validated flag; an invalid value warns and uses `default`.
+
+    Falls back to the built-in default, not to the ini value: the user asked for
+    something explicit on the command line, and silently keeping a different
+    setting from a file they may not remember would be harder to diagnose than
+    the documented default.
+    """
+    try:
+        setattr(config, attribute, parse(args_value))
+    except ValueError as exc:
+        setattr(config, attribute, default)
+        message = (f"invalid value for {flag} ({args_value!r}): {exc}. "
+                   f"Using the default ({default}).")
+        if warnings is None:
+            logger.warning("Settings: %s", message)
+        else:
+            warnings.append(message)
+
+
+def _apply_args(args, warnings=None):
     """Write parsed CLI flags into `config` before any other module reads it.
 
     Every assignment is conditional on the flag actually having been supplied
     (None = absent, see _build_parser). Anything the user did not pass is left
     exactly as the settings file — applied just before this — left it, which is
     what implements defaults < ini < CLI.
+
+    Invalid --beam-size / --idle-unload values never stop startup: they fall
+    back to the default and are appended to `warnings` (the SettingsResult's
+    list, reported once logging exists) or logged when no list is given.
     """
     if args.refine is not None:
         config.USE_REFINER = args.refine
@@ -656,6 +883,16 @@ def _apply_args(args):
         config.WHISPER_MODEL = args.model
     if args.hotkey:
         config.HOTKEY = args.hotkey
+    if args.preload is not None:
+        config.PRELOAD_MODEL = args.preload
+    if args.beam_size is not None:
+        _apply_validated(args.beam_size, "--beam-size", settings.parse_beam_size,
+                         "BEAM_SIZE", config.DEFAULT_BEAM_SIZE, warnings)
+    if args.idle_unload is not None:
+        _apply_validated(args.idle_unload, "--idle-unload",
+                         settings.parse_idle_unload_minutes,
+                         "IDLE_UNLOAD_MINUTES", config.DEFAULT_IDLE_UNLOAD_MINUTES,
+                         warnings)
 
 
 def _configure(argv=None):
@@ -669,7 +906,7 @@ def _configure(argv=None):
     """
     args = _parse_args(argv)
     result = settings.load_and_apply(args.config)
-    _apply_args(args)
+    _apply_args(args, warnings=result.warnings)
     return result
 
 
@@ -697,6 +934,42 @@ def _report_settings(result):
             _message_box(result.error)
 
 
+_NON_BLOCKING_VALUE_FLAGS = frozenset({"--beam-size", "--idle-unload"})
+
+
+def _normalize_validated_value_flags(argv, parser):
+    """Rewrite negative non-digit values for non-blocking flags as ``--flag=val``.
+
+    argparse only recognises plain negative numbers (like ``-1``) as values;
+    spellings such as ``--idle-unload -inf``, ``-nan`` or ``-1e3`` look like
+    unknown options to argparse and trigger exit code 2 before our non-blocking
+    validator runs. Joining ``[flag, val]`` into ``flag=val`` whenever ``val``
+    starts with ``-`` and is not a registered option lets those bad values reach
+    ``_apply_validated`` and degrade to a logged warning instead of aborting
+    startup. Genuine following flags (like ``--idle-unload --lang en``) are left
+    untouched so a truly missing value is still reported.
+    """
+    known_options = set(parser._option_string_actions)
+    out = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        token = argv[i]
+        if token == "--":
+            out.extend(argv[i:])
+            break
+        if token in _NON_BLOCKING_VALUE_FLAGS and i + 1 < n:
+            nxt = argv[i + 1]
+            nxt_opt = nxt.split("=", 1)[0]
+            if nxt.startswith("-") and nxt != "--" and nxt_opt not in known_options:
+                out.append(f"{token}={nxt}")
+                i += 2
+                continue
+        out.append(token)
+        i += 1
+    return out
+
+
 def _parse_args(argv=None):
     """Parse the command line, surviving a windowed process with no streams.
 
@@ -713,14 +986,18 @@ def _parse_args(argv=None):
     StringIO stand-in would keep growing for the life of the app, since nothing
     ever drains it.
     """
+    parser = _build_parser()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    normalized = _normalize_validated_value_flags(raw_argv, parser)
+
     if sys.stdout is not None and sys.stderr is not None:
-        return _build_parser().parse_args(argv)
+        return parser.parse_args(normalized)
 
     buffer = io.StringIO()
     real_stdout, real_stderr = sys.stdout, sys.stderr
     sys.stdout = sys.stderr = buffer
     try:
-        return _build_parser().parse_args(argv)
+        return parser.parse_args(normalized)
     except SystemExit:
         _message_box(buffer.getvalue().strip() or "Invalid command line.")
         raise
@@ -779,6 +1056,10 @@ def main():
     logger.info("Voice Dictation Tool")
     logger.info("Engine: %s%s%s", engine, refine_mode, lang_info)
     logger.info("Model: %s | Output: %s", config.WHISPER_MODEL, output_mode)
+    logger.info(
+        "Tuning: beam_size=%s | preload=%s | idle_unload_minutes=%s",
+        config.BEAM_SIZE, config.PRELOAD_MODEL, config.IDLE_UNLOAD_MINUTES,
+    )
     # Logged after _register_hotkey(), so this is the combination actually in
     # force rather than the one that was asked for.
     if config.HOTKEY is None:
@@ -788,9 +1069,9 @@ def main():
         logger.info("Press the hotkey to start recording, press again to stop and paste.")
     logger.info("The app runs in the system tray. Right-click the tray icon to quit.")
 
-    # Preload the model in the background while the tray/hotkey come up.
-    _startup_title = f"{_label()} — Loading model…"
-    threading.Thread(target=_preload_model, daemon=True).start()
+    # Preload the model in the background while the tray/hotkey come up
+    # (unless preload is off, in which case the first recording loads it).
+    _start_model_lifecycle()
 
     # Create and run system tray icon
     tray_icon = Icon(
@@ -799,8 +1080,9 @@ def main():
         title=_startup_title,
         menu=Menu(MenuItem("Quit", on_quit)),
     )
-    # Re-sync in case preload finished while the icon was being constructed.
-    _set_tray_title(_startup_title)
+    # Re-sync in case preload finished while the icon was being constructed
+    # (only if still idle — never clobber an active recording/processing state).
+    _sync_startup_title()
 
     # Ctrl+C / console-close cannot cleanly unwind the native message pump, so
     # route those events through our own clean shutdown instead. Skipped with no
