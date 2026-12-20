@@ -29,7 +29,16 @@ class Recorder:
             dtype="float32",
             callback=self._callback,
         )
-        stream.start()
+        try:
+            stream.start()
+        except BaseException:
+            # Close the constructed stream so a failed start cannot leak a
+            # capture handle, without masking the original startup exception.
+            try:
+                stream.close()
+            except Exception:
+                pass
+            raise
         self._stream = stream
         self._recording = True
 
@@ -39,10 +48,18 @@ class Recorder:
         Returns None if no audio frames were captured.
         """
         self._recording = False
-        if self._stream:
-            self._stream.stop()
-            self._stream.close()
-            self._stream = None
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+            except BaseException:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                raise
+            stream.close()
 
         if not self._frames:
             return None
