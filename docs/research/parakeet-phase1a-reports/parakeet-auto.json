@@ -1,0 +1,341 @@
+{
+  "system": {
+    "platform": "Windows-10-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 142 Stepping 10, GenuineIntel",
+    "logical_cpus": 8,
+    "python": "3.11.9",
+    "numpy": "2.4.6",
+    "onnx_asr": "0.13.0",
+    "onnxruntime": "1.32.0",
+    "huggingface_hub": "2.8.0"
+  },
+  "dependencies": [
+    {
+      "name": "anyio",
+      "version": "4.16.0",
+      "license": "MIT"
+    },
+    {
+      "name": "click",
+      "version": "8.5.1",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "name": "colorama",
+      "version": "0.4.6",
+      "license": "BSD License"
+    },
+    {
+      "name": "filelock",
+      "version": "4.7.0",
+      "license": "MIT"
+    },
+    {
+      "name": "flatbuffers",
+      "version": "26.12.11",
+      "license": "Apache 2.0"
+    },
+    {
+      "name": "fsspec",
+      "version": "2026.9.0",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "name": "h11",
+      "version": "0.16.0",
+      "license": "MIT"
+    },
+    {
+      "name": "hf-xet",
+      "version": "1.8.2",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "httpcore2",
+      "version": "2.18.1",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "name": "httpx2",
+      "version": "2.18.1",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "name": "huggingface_hub",
+      "version": "2.8.0",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "idna",
+      "version": "3.22",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "name": "numpy",
+      "version": "2.4.6",
+      "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+    },
+    {
+      "name": "onnx-asr",
+      "version": "0.13.0",
+      "license": "MIT"
+    },
+    {
+      "name": "onnxruntime",
+      "version": "1.32.0",
+      "license": "MIT License"
+    },
+    {
+      "name": "packaging",
+      "version": "26.4",
+      "license": "Apache-2.0 OR BSD-2-Clause"
+    },
+    {
+      "name": "protobuf",
+      "version": "7.37.1",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "name": "PyYAML",
+      "version": "6.0.5",
+      "license": "MIT"
+    },
+    {
+      "name": "tqdm",
+      "version": "4.70.2",
+      "license": "MPL-2.0 AND MIT"
+    },
+    {
+      "name": "truststore",
+      "version": "0.10.5",
+      "license": "MIT"
+    },
+    {
+      "name": "typing_extensions",
+      "version": "4.16.0",
+      "license": "PSF-2.0"
+    }
+  ],
+  "artifacts": {
+    "nemo-parakeet-tdt-0.6b-v3": {
+      "repo_id": "istupakov/parakeet-tdt-0.6b-v3-onnx",
+      "revision": "2b137ccbd5ba5421c1e1391a227af0ab94a9beb5",
+      "subfolder": null,
+      "selected_files": [
+        "README.md",
+        "config.json",
+        "decoder_joint-model.int8.onnx",
+        "encoder-model.int8.onnx",
+        "nemo128.onnx",
+        "vocab.txt"
+      ],
+      "files": [
+        {
+          "name": "README.md",
+          "size_bytes": 2582,
+          "sha256": "590aa6bb6b47008675f87aaf4a465228a88915cb77ba23c990f526404a2b7730"
+        },
+        {
+          "name": "config.json",
+          "size_bytes": 221,
+          "sha256": "eaab520009b972fb278a2ecdadb80661031aac7d14cda8b23b6a89eefe1ddd1c"
+        },
+        {
+          "name": "decoder_joint-model.int8.onnx",
+          "size_bytes": 23543873,
+          "sha256": "d72f8bc415771d70a03ce0bc5cb4d585ea1affb38d6c8177b44552915e5863b6"
+        },
+        {
+          "name": "encoder-model.int8.onnx",
+          "size_bytes": 636386400,
+          "sha256": "e8d4ad9e39f32d3fa75d7b688bd125fb9e4e471f84ef633254d8407982c80642"
+        },
+        {
+          "name": "nemo128.onnx",
+          "size_bytes": 138778,
+          "sha256": "52a876971ab68a567d3654ae5790234601146ca2808381204e00fdc5b99a3c07"
+        },
+        {
+          "name": "vocab.txt",
+          "size_bytes": 93939,
+          "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
+        }
+      ]
+    }
+  },
+  "config": {
+    "models": [
+      "nemo-parakeet-tdt-0.6b-v3"
+    ],
+    "quantization": "int8",
+    "pad_ms": [
+      0
+    ],
+    "cpu_threads": 0,
+    "runs": 3,
+    "include_transcripts": false
+  },
+  "clips": [
+    {
+      "name": "en_01.wav",
+      "duration_s": 3.505,
+      "has_reference": true
+    },
+    {
+      "name": "en_02.wav",
+      "duration_s": 14.225,
+      "has_reference": true
+    },
+    {
+      "name": "en_03.wav",
+      "duration_s": 5.025,
+      "has_reference": true
+    },
+    {
+      "name": "en_04.wav",
+      "duration_s": 23.315,
+      "has_reference": true
+    },
+    {
+      "name": "en_05.wav",
+      "duration_s": 11.065,
+      "has_reference": true
+    },
+    {
+      "name": "es_01.wav",
+      "duration_s": 16.269,
+      "has_reference": true
+    },
+    {
+      "name": "es_02.wav",
+      "duration_s": 18.619,
+      "has_reference": true
+    },
+    {
+      "name": "es_03.wav",
+      "duration_s": 17.859,
+      "has_reference": true
+    },
+    {
+      "name": "es_04.wav",
+      "duration_s": 18.089,
+      "has_reference": true
+    },
+    {
+      "name": "es_05.wav",
+      "duration_s": 19.199,
+      "has_reference": true
+    }
+  ],
+  "results": [
+    {
+      "model": "nemo-parakeet-tdt-0.6b-v3",
+      "quantization": "int8",
+      "pad_ms": 0,
+      "cpu_threads": 0,
+      "cold_load_s": 2.5743679000006523,
+      "warm_latencies_s": [
+        0.5047701000003144,
+        0.4291957999994338,
+        0.45755909999934374,
+        1.7830241000010574,
+        1.6724151000016718,
+        1.783423999997467,
+        0.6697082999999111,
+        0.6433739000021887,
+        0.6335693000000902,
+        2.7683326000005763,
+        3.221252999999706,
+        3.0531288999991375,
+        2.2688004999981786,
+        2.275148900000204,
+        1.6131439000018872,
+        2.291697100001329,
+        2.255260300000373,
+        2.3892582999978913,
+        2.368000700000266,
+        2.1646428000021842,
+        2.3330922999994073,
+        2.0703828999976395,
+        2.1557190000021365,
+        1.968938199999684,
+        1.9360629999973753,
+        1.850956700000097,
+        2.0587288000024273,
+        2.087149599999975,
+        2.013707999998587,
+        2.0711394999998447
+      ],
+      "warm_p50_s": 2.0645558500000334,
+      "warm_p95_s": 2.9249705649997844,
+      "rtf_p50": 0.12535845694195163,
+      "idle_ram_mb": 63.609375,
+      "loaded_ram_mb": 780.28515625,
+      "peak_ram_mb": 1270.00390625,
+      "post_unload_ram_mb": 100.33203125,
+      "wer": 0.9269662921348315,
+      "clips": [
+        {
+          "name": "en_01.wav",
+          "duration_s": 3.505,
+          "warm_p50_s": 0.45755909999934374,
+          "wer": 0.875
+        },
+        {
+          "name": "en_02.wav",
+          "duration_s": 14.225,
+          "warm_p50_s": 1.7830241000010574,
+          "wer": 0.8604651162790697
+        },
+        {
+          "name": "en_03.wav",
+          "duration_s": 5.025,
+          "warm_p50_s": 0.6433739000021887,
+          "wer": 0.8181818181818182
+        },
+        {
+          "name": "en_04.wav",
+          "duration_s": 23.315,
+          "warm_p50_s": 3.0531288999991375,
+          "wer": 0.796875
+        },
+        {
+          "name": "en_05.wav",
+          "duration_s": 11.065,
+          "warm_p50_s": 2.2688004999981786,
+          "wer": 0.8709677419354839
+        },
+        {
+          "name": "es_01.wav",
+          "duration_s": 16.269,
+          "warm_p50_s": 2.291697100001329,
+          "wer": 1.0
+        },
+        {
+          "name": "es_02.wav",
+          "duration_s": 18.619,
+          "warm_p50_s": 2.3330922999994073,
+          "wer": 1.0
+        },
+        {
+          "name": "es_03.wav",
+          "duration_s": 17.859,
+          "warm_p50_s": 2.0703828999976395,
+          "wer": 1.0
+        },
+        {
+          "name": "es_04.wav",
+          "duration_s": 18.089,
+          "warm_p50_s": 1.9360629999973753,
+          "wer": 1.0
+        },
+        {
+          "name": "es_05.wav",
+          "duration_s": 19.199,
+          "warm_p50_s": 2.0711394999998447,
+          "wer": 1.0
+        }
+      ]
+    }
+  ]
+}

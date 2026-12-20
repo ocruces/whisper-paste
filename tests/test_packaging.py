@@ -381,6 +381,38 @@ def test_benchmark_script_is_dev_only_and_never_bundled():
             assert "benchmark_whisper" not in _read(os.path.join(package_dir, name)), name
 
 
+def test_parakeet_benchmark_script_is_dev_only_and_never_bundled():
+    """scripts/benchmark_parakeet.py is a Stage 1 evaluation tool, not the app.
+
+    It must never reach the portable ZIP (spec / build.ps1), the wheel, or any
+    import from the app package.
+    """
+    assert os.path.isfile(os.path.join(REPO_ROOT, "scripts", "benchmark_parakeet.py"))
+    assert "benchmark_parakeet" not in _read(SPEC)
+    assert "benchmark_parakeet" not in _read(BUILD_PS1)
+    assert "benchmark_parakeet" not in _read(PYPROJECT)
+
+    with open(PYPROJECT, "rb") as fh:
+        pyproject = tomllib.load(fh)
+    assert pyproject["tool"]["setuptools"]["packages"] == ["whisper_paste"]
+
+    package_dir = os.path.join(REPO_ROOT, "whisper_paste")
+    for name in os.listdir(package_dir):
+        if name.endswith(".py"):
+            assert "benchmark_parakeet" not in _read(os.path.join(package_dir, name)), name
+
+
+def test_phase1a_keeps_onnx_asr_out_of_app_and_build_inputs():
+    """Temporary Phase 1A gate: retire this test when Phase 1B integrates onnx-asr."""
+    assert "onnx-asr" not in _read(PYPROJECT)
+    assert "onnx-asr" not in _read(REQUIREMENTS_BUILD)
+
+    package_dir = os.path.join(REPO_ROOT, "whisper_paste")
+    for name in os.listdir(package_dir):
+        if name.endswith(".py"):
+            assert "onnx_asr" not in _read(os.path.join(package_dir, name)), name
+
+
 def test_allowed_packaging_inputs_have_no_legacy_manifest_or_requirement_refs():
     paths = [
         os.path.join(REPO_ROOT, "CLAUDE.md"),
