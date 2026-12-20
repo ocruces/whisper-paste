@@ -1,0 +1,223 @@
+{
+  "system": {
+    "platform": "Windows-10-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 142 Stepping 10, GenuineIntel",
+    "logical_cpus": 8,
+    "python": "3.11.9",
+    "numpy": "2.4.6",
+    "moonshine_voice": "0.1.6"
+  },
+  "dependencies": [
+    {
+      "name": "certifi",
+      "version": "2026.11.20",
+      "license": "MPL-2.0"
+    },
+    {
+      "name": "cffi",
+      "version": "2.1.1",
+      "license": "MIT-0"
+    },
+    {
+      "name": "charset-normalizer",
+      "version": "3.5.3",
+      "license": "MIT"
+    },
+    {
+      "name": "filelock",
+      "version": "4.7.0",
+      "license": "MIT"
+    },
+    {
+      "name": "google-crc32c",
+      "version": "1.9.1",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "idna",
+      "version": "3.22",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "name": "moonshine-voice",
+      "version": "0.1.6",
+      "license": "MIT"
+    },
+    {
+      "name": "numpy",
+      "version": "2.4.6",
+      "license": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+    },
+    {
+      "name": "platformdirs",
+      "version": "4.16.0",
+      "license": "MIT"
+    },
+    {
+      "name": "requests",
+      "version": "2.34.2",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "sounddevice",
+      "version": "0.5.6",
+      "license": "MIT"
+    },
+    {
+      "name": "tqdm",
+      "version": "4.70.2",
+      "license": "MPL-2.0 AND MIT"
+    },
+    {
+      "name": "urllib3",
+      "version": "2.8.1",
+      "license": "MIT"
+    }
+  ],
+  "artifacts": {
+    "en/SMALL_STREAMING": {
+      "download_url": "https://download.moonshine.ai/model/small-streaming-en/quantized_26_11_02",
+      "files": [
+        {
+          "name": "adapter.ort",
+          "size_bytes": 2870320,
+          "sha256": "100d4806a3ba19b739fa9ae5c952e4d5267983090eea4a085e08d3e0bfd6875b"
+        },
+        {
+          "name": "cross_kv.ort",
+          "size_bytes": 5356496,
+          "sha256": "aa0ed033b7065ef744c36dce00228c708b43f2f2410e8ec782a960105c8595f7"
+        },
+        {
+          "name": "decoder_kv.ort",
+          "size_bytes": 82043616,
+          "sha256": "e4fae3869851b861177b5e1619c77ec9262365b2747ec322298d11753e88b38d"
+        },
+        {
+          "name": "encoder.ort",
+          "size_bytes": 44148536,
+          "sha256": "f61486dc7b017cee99196366dcc977a173f45f2f387b0b7977695d0f0565d234"
+        },
+        {
+          "name": "frontend.model.ort",
+          "size_bytes": 26992,
+          "sha256": "4a8d5ef7e99a5e3011dbf09ffac4176056587f2aec20f885d606b9f55fbed408"
+        },
+        {
+          "name": "frontend.weights.ort",
+          "size_bytes": 7769416,
+          "sha256": "5379f3dfebe849c6cbacf84f0aa7441956f9572efe1720d44aa267e7dff93056"
+        },
+        {
+          "name": "streaming_config.json",
+          "size_bytes": 512,
+          "sha256": "26f02b6afb22d60871a5efd85c3d38e569cc0ddb6c5eb6e93d3260152ae8a47a"
+        },
+        {
+          "name": "tokenizer.bin",
+          "size_bytes": 249974,
+          "sha256": "6884b35fd6377d4c4d32336a0bc152f36b64d1e45b6503683cdc238250a8472d"
+        }
+      ]
+    }
+  },
+  "config": {
+    "language": "en",
+    "arches": [
+      "SMALL_STREAMING"
+    ],
+    "runs": 3,
+    "include_transcripts": false
+  },
+  "clips": [
+    {
+      "name": "en_01.wav",
+      "duration_s": 3.505,
+      "has_reference": true
+    },
+    {
+      "name": "en_02.wav",
+      "duration_s": 14.225,
+      "has_reference": true
+    },
+    {
+      "name": "en_03.wav",
+      "duration_s": 5.025,
+      "has_reference": true
+    },
+    {
+      "name": "en_04.wav",
+      "duration_s": 23.315,
+      "has_reference": true
+    },
+    {
+      "name": "en_05.wav",
+      "duration_s": 11.065,
+      "has_reference": true
+    }
+  ],
+  "results": [
+    {
+      "language": "en",
+      "arch": "SMALL_STREAMING",
+      "cold_load_s": 0.6466868999996223,
+      "warm_latencies_s": [
+        0.6490468999982113,
+        0.5504740000033053,
+        0.5620271000007051,
+        2.9149915000016335,
+        2.55891100000008,
+        2.4898933000004035,
+        0.7418841000035172,
+        0.7465780999991694,
+        0.783566800004337,
+        4.057017500002985,
+        3.8766691999990144,
+        3.957787499995902,
+        1.7970617999962997,
+        1.8070863999964786,
+        1.9387652000004891
+      ],
+      "warm_p50_s": 1.8070863999964786,
+      "warm_p95_s": 3.987556499998027,
+      "rtf_p50": 0.16627360926437976,
+      "idle_ram_mb": 40.80859375,
+      "loaded_ram_mb": 230.7734375,
+      "peak_ram_mb": 463.890625,
+      "post_unload_ram_mb": 84.17578125,
+      "wer": 0.07643312101910828,
+      "clips": [
+        {
+          "name": "en_01.wav",
+          "duration_s": 3.505,
+          "warm_p50_s": 0.5620271000007051,
+          "wer": 0.25
+        },
+        {
+          "name": "en_02.wav",
+          "duration_s": 14.225,
+          "warm_p50_s": 2.55891100000008,
+          "wer": 0.06976744186046512
+        },
+        {
+          "name": "en_03.wav",
+          "duration_s": 5.025,
+          "warm_p50_s": 0.7465780999991694,
+          "wer": 0.09090909090909091
+        },
+        {
+          "name": "en_04.wav",
+          "duration_s": 23.315,
+          "warm_p50_s": 3.957787499995902,
+          "wer": 0.0625
+        },
+        {
+          "name": "en_05.wav",
+          "duration_s": 11.065,
+          "warm_p50_s": 1.8070863999964786,
+          "wer": 0.06451612903225806
+        }
+      ]
+    }
+  ]
+}

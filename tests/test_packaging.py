@@ -381,6 +381,23 @@ def test_benchmark_script_is_dev_only_and_never_bundled():
             assert "benchmark_whisper" not in _read(os.path.join(package_dir, name)), name
 
 
+def test_moonshine_benchmark_script_is_dev_only_and_never_bundled():
+    """scripts/benchmark_moonshine.py is a Stage 2 research tool, not the app."""
+    assert os.path.isfile(os.path.join(REPO_ROOT, "scripts", "benchmark_moonshine.py"))
+    assert "benchmark_moonshine" not in _read(SPEC)
+    assert "benchmark_moonshine" not in _read(BUILD_PS1)
+    assert "benchmark_moonshine" not in _read(PYPROJECT)
+    assert "moonshine-voice" not in _read(PYPROJECT)
+    assert "moonshine-voice" not in _read(REQUIREMENTS_BUILD)
+
+    package_dir = os.path.join(REPO_ROOT, "whisper_paste")
+    for name in os.listdir(package_dir):
+        if name.endswith(".py"):
+            source = _read(os.path.join(package_dir, name))
+            assert "benchmark_moonshine" not in source, name
+            assert "moonshine_voice" not in source, name
+
+
 def test_allowed_packaging_inputs_have_no_legacy_manifest_or_requirement_refs():
     paths = [
         os.path.join(REPO_ROOT, "CLAUDE.md"),
