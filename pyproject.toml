@@ -27,7 +27,7 @@ dependencies = [
     "pywhispercpp",
     "sounddevice",
     "numpy",
-    "keyboard",
+    "keyboard @ https://github.com/ocruces/keyboard/archive/0fe8757a0669532d5f6aabfaeddf30f1dd619a4f.zip#sha256=d31b4d2719e64de2a2f7b257ab290974a906c519b72a7da119e5bd99f7ff164f",
     "pystray",
     "Pillow",
     "pywin32",

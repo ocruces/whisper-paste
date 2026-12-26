@@ -212,8 +212,9 @@ huggingface_hub==1.27.0 \
     --hash=sha256:c1fed40ea82a6b41b477f5243546549b792ae0a93abcea608cff66089bf8f8df
 idna==3.18 \
     --hash=sha256:7f952cbe720b688055e3f87de14f5c3e5fdaa8bc3928985c4077ca689de849a2
-keyboard==0.13.5 \
-    --hash=sha256:8e9c2422f1217e0bd84489b9ecd361027cc78415828f4fe4f88dd4acd587947b
+# Built from https://github.com/ocruces/keyboard/archive/0fe8757a0669532d5f6aabfaeddf30f1dd619a4f.zip#sha256=d31b4d2719e64de2a2f7b257ab290974a906c519b72a7da119e5bd99f7ff164f
+packaging/vendor/keyboard-0.13.5-py3-none-any.whl \
+    --hash=sha256:a36cb6dbc78e83f32d8c977af245f26dade61094e0185c618eb6c43180b94ee8
 numpy==2.4.6 \
     --hash=sha256:1e254a00cdf42b1e4d5b3d68d33af63268d41340d8885df2ab6470f2e1500147
 onnxruntime==1.28.0 \

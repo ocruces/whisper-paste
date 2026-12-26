@@ -231,7 +231,13 @@ if ($venvUsable) {
     # hash-checked install from the wrong index is not a security property,
     # it is theatre.
     Write-Host "Installing pinned build requirements ..."
-    & $buildVenvPython -m pip install --only-binary :all: --require-hashes --no-deps --isolated -r $reqBuild
+    # Resolve the pinned local keyboard wheel from the repository root.
+    Push-Location $root
+    try {
+        & $buildVenvPython -m pip install --only-binary :all: --require-hashes --no-deps --isolated -r $reqBuild
+    } finally {
+        Pop-Location
+    }
     if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: pinned install failed." -ForegroundColor Red; exit 1 }
 
     Set-Content -Path $stamp -Value $reqHash -Encoding utf8

@@ -28,6 +28,7 @@ import whisper_paste
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKAGING = os.path.join(REPO_ROOT, "packaging")
+KEYBOARD_WHEEL = "packaging/vendor/keyboard-0.13.5-py3-none-any.whl"
 
 REQUIREMENTS_BUILD = os.path.join(REPO_ROOT, "requirements-build.txt")
 PYPROJECT = os.path.join(REPO_ROOT, "pyproject.toml")
@@ -90,7 +91,8 @@ def test_every_build_requirement_is_pinned_exactly():
     unpinned line and the closure is no longer a closure.
     """
     unpinned = [line for line in _requirement_lines()
-                if not re.match(r"^[A-Za-z0-9._-]+==", line)]
+                if not re.match(r"^[A-Za-z0-9._-]+==", line)
+                and line.split()[0] != KEYBOARD_WHEEL]
 
     assert unpinned == [], f"not pinned with '==': {unpinned}"
 
@@ -813,3 +815,17 @@ def test_build_script_writes_launchers_without_a_bom():
 
     assert len(writes) == 1, f"expected one launcher write, got {writes}"
     assert "-Encoding ascii" in writes[0]
+
+def test_keyboard_fork_is_pinned_and_bundled():
+    import hashlib
+    from pathlib import Path
+
+    deps = tomllib.loads(_read(PYPROJECT))["project"]["dependencies"]
+    pin = next(d for d in deps if d.startswith("keyboard"))
+    assert re.fullmatch(r"keyboard @ https://github.com/ocruces/keyboard/archive/[a-f0-9]{40}\.zip#sha256=[a-f0-9]{64}", pin)
+    wheel = Path(REPO_ROOT, KEYBOARD_WHEEL)
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    assert f"{KEYBOARD_WHEEL} --hash=sha256:{digest}" in _requirement_lines()
+    with zipfile.ZipFile(wheel) as archive:
+        assert any(p.endswith("/LICENSE.txt") for p in archive.namelist())
+        assert b"UnhookWindowsHookEx(hook)" in archive.read("keyboard/_winkeyboard.py")
